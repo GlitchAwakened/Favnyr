@@ -17,7 +17,7 @@
 
 stdenv.mkDerivation rec {
   pname = "favnyr";
-  version = "0.3.8";
+  version = "0.3.9";
 
   # One release, one architecture. A second architecture cannot be another entry
   # in the flake's system list: each one has its own archive and its own hash, so
@@ -25,7 +25,7 @@ stdenv.mkDerivation rec {
   # here, and `meta.platforms` widened to match.
   src = fetchurl {
     url = "https://github.com/GlitchAwakened/Favnyr/releases/download/v${version}/favnyr-linux-x86_64.tar.gz";
-    hash = "sha256-nom0so8vv1um98+YyiMu4eQzONvrWy5QtDRuW4aXCo0=";
+    hash = "sha256-b+qOPRYHdpM25Jk9cm0KvoDQSQmvHswlavHgQPDNtUc=";
   };
 
   nativeBuildInputs = [
