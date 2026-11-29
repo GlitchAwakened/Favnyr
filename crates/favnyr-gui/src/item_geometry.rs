@@ -1,10 +1,54 @@
-//! Item geometry queries independent of Slint models and filesystem state.
+//! Shared item geometry queries independent of filesystem state.
 //!
 //! List bands remain the source of truth for variable-height items. Adapters
 //! supply those bands directly from a slice or model, without copying the
 //! collection or maintaining a second geometry cache.
 
 use std::ops::Range;
+
+pub(crate) const COMPACT_ICON_ROW_HEIGHT: f32 = 28.0;
+
+/// Content height before the configured spacing is added.
+pub(crate) fn zoom_to_height(zoom: i32) -> f32 {
+    match zoom.clamp(0, favnyr_core::config::MAX_THUMBNAIL_ZOOM) {
+        0 => COMPACT_ICON_ROW_HEIGHT,
+        level => 52.0 + (level - 1) as f32 * 24.0,
+    }
+}
+
+pub(crate) fn effective_row_height(preview_capable: bool, zoom: i32, compact: bool) -> f32 {
+    if zoom >= 1 && compact && !preview_capable {
+        COMPACT_ICON_ROW_HEIGHT
+    } else {
+        zoom_to_height(zoom)
+    }
+}
+
+pub(crate) fn grid_image_size(zoom: i32) -> f32 {
+    [48.0, 64.0, 88.0, 112.0, 136.0, 160.0, 192.0, 224.0, 256.0][zoom.clamp(0, 8) as usize]
+}
+
+pub(crate) fn grid_to_ui(grid: GridLayout) -> crate::ItemGrid {
+    crate::ItemGrid {
+        columns: grid.columns as i32,
+        cell_width: grid.cell_width,
+        cell_height: grid.cell_height,
+        gap: grid.gap,
+        left: grid.left,
+        top: grid.top,
+    }
+}
+
+pub(crate) fn grid_from_ui(grid: crate::ItemGrid) -> Option<GridLayout> {
+    (grid.columns > 0 && grid.cell_width > 0.0 && grid.cell_height > 0.0).then_some(GridLayout {
+        columns: grid.columns.max(1) as usize,
+        cell_width: grid.cell_width,
+        cell_height: grid.cell_height,
+        gap: grid.gap.max(0.0),
+        left: grid.left,
+        top: grid.top,
+    })
+}
 
 /// A half-open vertical band in logical content coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -120,8 +164,16 @@ impl GridLayout {
 
     /// The middle third of a folder/application remains its file drop target.
     /// Blank row tails and cell gaps instead designate an insertion position.
+    /// Below the last row of items nothing is designated, as below the last
+    /// line of a list: that area stays free for a plain drop into the folder.
+    /// The end of the order is reached from the last item's far half or from
+    /// the blank tail of its row.
     pub fn insertion_gap(self, count: usize, x: f32, y: f32, keep_center: bool) -> Option<usize> {
         if count == 0 || !x.is_finite() || !y.is_finite() || x < self.left || y < 0.0 {
+            return None;
+        }
+        let last = self.rect(count - 1);
+        if y >= last.top + last.height {
             return None;
         }
         if let Some(index) = self.index_at(count, x, y) {
@@ -172,11 +224,215 @@ impl GridLayout {
             _ => index,
         }
     }
+}
+
+/// Cells of one section of a grid: the items `first..end`, laid out as a
+/// regular lattice whose first row starts at `top`. The band from
+/// `header_top` to `top` holds the section's header and the lattice's own
+/// top margin; it belongs to no item. A collapsed section has `end == first`
+/// and keeps only its header band.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GridSpan {
+    pub first: usize,
+    pub end: usize,
+    pub header_top: f32,
+    pub top: f32,
+}
+
+/// A grid split into sections: one cell lattice, restarted under each
+/// section's header. Without spans it is the plain lattice, so every consumer
+/// handles a flat grid and a sectioned one through the same five queries. The
+/// spans count one entry per section, never one per item: a resize recomputes
+/// them and the lattice, nothing per row.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SectionedGrid {
+    pub layout: GridLayout,
+    pub spans: Vec<GridSpan>,
+}
+
+impl SectionedGrid {
+    /// The plain lattice, as the live code gets it from a panel without
+    /// sections.
+    #[cfg(test)]
+    pub fn flat(layout: GridLayout) -> Self {
+        Self {
+            layout,
+            spans: Vec::new(),
+        }
+    }
+
+    /// Places sections of `shown` items each under a header of
+    /// `header_height`, from the top of the content. A section without a
+    /// shown item keeps its header alone; the trailing gap of a section's
+    /// last row separates it from the next header.
+    pub fn lay_out(layout: GridLayout, shown: &[usize], header_height: f32) -> Self {
+        let stride = layout.cell_height + layout.gap;
+        let mut y = 0.0;
+        let mut first = 0;
+        let spans = shown
+            .iter()
+            .map(|&count| {
+                let header_top = y;
+                let top = header_top + header_height + layout.top;
+                y = if count == 0 {
+                    header_top + header_height
+                } else {
+                    top + count.div_ceil(layout.columns.max(1)) as f32 * stride
+                };
+                let span = GridSpan {
+                    first,
+                    end: first + count,
+                    header_top,
+                    top,
+                };
+                first += count;
+                span
+            })
+            .collect();
+        Self { layout, spans }
+    }
+
+    fn whole(&self) -> GridSpan {
+        GridSpan {
+            first: 0,
+            end: usize::MAX,
+            header_top: 0.0,
+            top: self.layout.top,
+        }
+    }
+
+    /// Position of the span holding `index`. A collapsed span holds nothing,
+    /// so the last span starting at or before the index is the one.
+    fn span_index(&self, index: usize) -> Option<usize> {
+        self.spans
+            .partition_point(|span| span.first <= index)
+            .checked_sub(1)
+    }
+
+    fn span_of(&self, index: usize) -> GridSpan {
+        self.span_index(index)
+            .map_or_else(|| self.whole(), |at| self.spans[at])
+    }
+
+    /// Span whose region contains `y`: from its header to the next header.
+    fn span_at_y(&self, y: f32) -> GridSpan {
+        self.spans
+            .partition_point(|span| span.header_top <= y)
+            .checked_sub(1)
+            .map_or_else(|| self.whole(), |at| self.spans[at])
+    }
+
+    fn local_rect(&self, span: GridSpan, local: usize) -> ItemRect {
+        let mut rect = self.layout.rect(local);
+        rect.top = rect.top - self.layout.top + span.top;
+        rect
+    }
+
+    pub fn rect(&self, index: usize) -> ItemRect {
+        let span = self.span_of(index);
+        self.local_rect(span, index - span.first)
+    }
+
+    pub fn bands(&self, count: usize) -> ItemBands<impl Fn(usize) -> ItemBand + '_> {
+        ItemBands::new(count, move |index| self.rect(index).band())
+    }
+
+    /// Header bands and the margin under them belong to no item.
+    pub fn index_at(&self, count: usize, x: f32, y: f32) -> Option<usize> {
+        if !y.is_finite() {
+            return None;
+        }
+        let span = self.span_at_y(y);
+        if y < span.top {
+            return None;
+        }
+        let local_count = span.end.min(count).saturating_sub(span.first);
+        let local = self
+            .layout
+            .index_at(local_count, x, y - span.top + self.layout.top)?;
+        Some(span.first + local)
+    }
+
+    /// The rectangle is cut per section: each section answers for its own
+    /// items in its own frame, and a section the rectangle never reaches
+    /// contributes nothing.
+    pub fn selection(
+        &self,
+        count: usize,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+    ) -> SectionedSelection {
+        if self.spans.is_empty() {
+            return SectionedSelection {
+                parts: vec![(0, self.layout.selection(count, x1, y1, x2, y2))],
+            };
+        }
+        let parts = self
+            .spans
+            .iter()
+            .filter(|span| span.end > span.first && span.first < count)
+            .map(|span| {
+                let local_count = span.end.min(count) - span.first;
+                let shift = span.top - self.layout.top;
+                (
+                    span.first,
+                    self.layout
+                        .selection(local_count, x1, y1 - shift, x2, y2 - shift),
+                )
+            })
+            .collect();
+        SectionedSelection { parts }
+    }
+
+    /// Vertical movement keeps the column across a section boundary: leaving
+    /// the first row of a section lands on the last row of the previous
+    /// section that shows items, leaving the last row lands on the first row
+    /// of the next one, clamped to the items that exist there.
+    pub fn move_cursor(&self, count: usize, index: usize, direction: i32) -> usize {
+        if count == 0 {
+            return 0;
+        }
+        let index = index.min(count - 1);
+        let Some(at) = self.span_index(index) else {
+            return self.layout.move_cursor(count, index, direction);
+        };
+        let columns = self.layout.columns.max(1);
+        let span = self.spans[at];
+        let local = index - span.first;
+        let local_count = span.end.min(count) - span.first;
+        let column = local % columns;
+        let shows = |span: &&GridSpan| span.end > span.first && span.first < count;
+        match direction {
+            0 if local >= columns => index - columns,
+            0 => self.spans[..at]
+                .iter()
+                .rev()
+                .find(shows)
+                .map_or(index, |prev| {
+                    let prev_count = prev.end.min(count) - prev.first;
+                    let last_row = (prev_count - 1) / columns * columns;
+                    prev.first + (last_row + column).min(prev_count - 1)
+                }),
+            1 if local / columns < (local_count - 1) / columns => {
+                span.first + (local + columns).min(local_count - 1)
+            }
+            1 => self.spans[at + 1..]
+                .iter()
+                .find(shows)
+                .map_or(index, |next| {
+                    let next_count = next.end.min(count) - next.first;
+                    next.first + column.min(next_count - 1)
+                }),
+            _ => self.layout.move_cursor(count, index, direction),
+        }
+    }
 
     /// A grid pointer identifies a column as well as a row. If it is in a gap,
     /// use a visible item instead of jumping to another part of the folder.
     pub fn capture_anchor(
-        self,
+        &self,
         count: usize,
         top: f32,
         height: f32,
@@ -204,6 +460,28 @@ impl GridLayout {
                 .anchor_on_item(visible.start, band.top.max(top), top)
                 .unwrap()
         })
+    }
+}
+
+/// Rectangular membership over a sectioned grid, one part per section the
+/// rectangle crosses.
+pub(crate) struct SectionedSelection {
+    parts: Vec<(usize, GridSelection)>,
+}
+
+impl SectionedSelection {
+    pub fn contains(&self, index: usize) -> bool {
+        self.parts
+            .iter()
+            .rev()
+            .find(|(first, _)| *first <= index)
+            .is_some_and(|(first, part)| part.contains(index - first))
+    }
+
+    pub fn first(&self) -> Option<usize> {
+        self.parts
+            .iter()
+            .find_map(|(first, part)| part.first().map(|index| first + index))
     }
 }
 
@@ -522,7 +800,15 @@ mod tests {
         assert_eq!(layout.insertion_gap(8, 150.0, 130.0, false), Some(3));
         assert_eq!(layout.insertion_gap(8, 35.0, 140.0, false), Some(3));
         assert_eq!(layout.insertion_gap(8, 250.0, 300.0, false), Some(8));
-        assert_eq!(layout.insertion_gap(8, 35.0, 500.0, false), Some(8));
+        // The far half of the last item also reaches the end of the order.
+        assert_eq!(layout.insertion_gap(8, 190.0, 300.0, false), Some(8));
+        // Below the last row of items, right under it or far down, no
+        // position is designated: the area is left to a plain drop.
+        assert_eq!(layout.insertion_gap(8, 35.0, 386.0, false), None);
+        assert_eq!(layout.insertion_gap(8, 35.0, 500.0, false), None);
+        assert_eq!(layout.insertion_gap(8, 250.0, 500.0, false), None);
+        // The gap between two rows still designates the start of the next.
+        assert_eq!(layout.insertion_gap(8, 35.0, 260.0, false), Some(6));
         assert_eq!(layout.insertion_gap(8, 250.0, 0.0, false), Some(0));
         assert_eq!(layout.insertion_gap(8, 20.0, 10.0, false), None);
         assert_eq!(layout.insertion_gap(0, 35.0, 10.0, false), None);
@@ -545,7 +831,7 @@ mod tests {
 
     #[test]
     fn grid_zoom_and_reflow_anchor_the_pointed_column_or_visible_selection() {
-        let old = grid();
+        let old = SectionedGrid::flat(grid());
         let count = 300;
         let top = 520.0;
         let pointer = (250.0, 20.0);
@@ -565,7 +851,7 @@ mod tests {
             columns: 2,
             cell_width: 100.0,
             cell_height: 140.0,
-            ..old
+            ..old.layout
         };
         for anchor in [anchor, selected] {
             let restored = resized.bands(count).restore_top(Some(anchor), top, 400.0);
@@ -580,6 +866,182 @@ mod tests {
             .unwrap();
         assert_eq!(gap_anchor.index, 3);
         assert_eq!(old.capture_anchor(0, 0.0, 400.0, pointer, None), None);
+    }
+
+    /// Three sections over six items: two items, a collapsed section, then
+    /// four items. Headers are 26 logical pixels tall.
+    fn sectioned() -> SectionedGrid {
+        SectionedGrid::lay_out(grid(), &[2, 0, 4], 26.0)
+    }
+
+    #[test]
+    fn sectioned_grid_restarts_the_lattice_under_each_header() {
+        let placed = sectioned();
+        assert_eq!(
+            placed.spans,
+            vec![
+                GridSpan {
+                    first: 0,
+                    end: 2,
+                    header_top: 0.0,
+                    top: 31.0
+                },
+                GridSpan {
+                    first: 2,
+                    end: 2,
+                    header_top: 161.0,
+                    top: 192.0
+                },
+                GridSpan {
+                    first: 2,
+                    end: 6,
+                    header_top: 187.0,
+                    top: 218.0
+                },
+            ]
+        );
+        assert_eq!(
+            placed.rect(1),
+            ItemRect {
+                left: 120.0,
+                top: 31.0,
+                width: 80.0,
+                height: 120.0
+            }
+        );
+        // The first item after the collapsed section starts that section's
+        // lattice, not the collapsed one.
+        assert_eq!(placed.rect(2).top, 218.0);
+        assert_eq!(
+            placed.rect(5),
+            ItemRect {
+                left: 30.0,
+                top: 348.0,
+                width: 80.0,
+                height: 120.0
+            }
+        );
+        let flat = SectionedGrid::flat(grid());
+        for index in 0..8 {
+            assert_eq!(flat.rect(index), grid().rect(index));
+        }
+    }
+
+    #[test]
+    fn sectioned_grid_hit_tests_skip_headers_and_count_per_section() {
+        let placed = sectioned();
+        let count = 6;
+        for y in [10.0, 30.9, 170.0, 190.0, 217.9] {
+            assert_eq!(placed.index_at(count, 40.0, y), None, "header band at {y}");
+        }
+        assert_eq!(placed.index_at(count, 125.0, 40.0), Some(1));
+        assert_eq!(placed.index_at(count, 40.0, 230.0), Some(2));
+        assert_eq!(placed.index_at(count, 215.0, 250.0), Some(4));
+        assert_eq!(placed.index_at(count, 40.0, 360.0), Some(5));
+        // The second row of the last section holds one item: its other
+        // columns are empty, as is the whole area below the last row.
+        assert_eq!(placed.index_at(count, 125.0, 360.0), None);
+        assert_eq!(placed.index_at(count, 40.0, 500.0), None);
+        for index in 0..count {
+            let rect = placed.rect(index);
+            assert_eq!(
+                placed.index_at(count, rect.left + 1.0, rect.top + 1.0),
+                Some(index)
+            );
+        }
+        let flat = SectionedGrid::flat(grid());
+        assert_eq!(
+            flat.index_at(8, 125.0, 140.0),
+            grid().index_at(8, 125.0, 140.0)
+        );
+    }
+
+    #[test]
+    fn sectioned_grid_cursor_crosses_section_boundaries_in_its_column() {
+        let placed = sectioned();
+        let count = 6;
+        // Up from the first row lands on the last row of the previous section
+        // that shows items, clamped to its last item.
+        assert_eq!(placed.move_cursor(count, 4, 0), 1);
+        assert_eq!(placed.move_cursor(count, 2, 0), 0);
+        assert_eq!(placed.move_cursor(count, 0, 0), 0);
+        assert_eq!(placed.move_cursor(count, 5, 0), 2);
+        // Down from the last row skips the collapsed section and keeps the
+        // column where the next section has it.
+        assert_eq!(placed.move_cursor(count, 1, 1), 3);
+        assert_eq!(placed.move_cursor(count, 3, 1), 5);
+        assert_eq!(placed.move_cursor(count, 5, 1), 5);
+        assert_eq!(placed.move_cursor(count, 4, 1), 5);
+        // Horizontal and absolute moves ignore sections.
+        assert_eq!(placed.move_cursor(count, 1, 5), 2);
+        assert_eq!(placed.move_cursor(count, 2, 4), 1);
+        assert_eq!(placed.move_cursor(count, 3, 2), 0);
+        assert_eq!(placed.move_cursor(count, 3, 3), 5);
+        assert_eq!(placed.move_cursor(0, 3, 1), 0);
+        let flat = SectionedGrid::flat(grid());
+        for (index, direction) in [(2, 0), (5, 1), (7, 0), (3, 4)] {
+            assert_eq!(
+                flat.move_cursor(8, index, direction),
+                grid().move_cursor(8, index, direction)
+            );
+        }
+    }
+
+    #[test]
+    fn sectioned_grid_rubber_band_selects_within_each_section_frame() {
+        let placed = sectioned();
+        let count = 6;
+        let points = [0.0, 40.0, 125.0, 215.0, 300.0];
+        let heights = [10.0, 40.0, 170.0, 230.0, 360.0, 500.0];
+        for x1 in points {
+            for x2 in points {
+                for y1 in heights {
+                    for y2 in heights {
+                        let selection = placed.selection(count, x1, y1, x2, y2);
+                        let expected: Vec<_> = (0..count)
+                            .filter(|&index| {
+                                let rect = placed.rect(index);
+                                rect.left + rect.width > x1.min(x2)
+                                    && rect.left <= x1.max(x2)
+                                    && rect.top + rect.height > y1.min(y2)
+                                    && rect.top <= y1.max(y2)
+                            })
+                            .collect();
+                        assert_eq!(
+                            (0..count)
+                                .filter(|&index| selection.contains(index))
+                                .collect::<Vec<_>>(),
+                            expected,
+                            "rectangle ({x1}, {y1}) to ({x2}, {y2})"
+                        );
+                        assert_eq!(selection.first(), expected.first().copied());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sectioned_grid_anchors_on_the_pointed_item_or_the_first_visible_one() {
+        let placed = sectioned();
+        let count = 6;
+        let pointed = placed
+            .capture_anchor(count, 200.0, 300.0, (40.0, 40.0), None)
+            .unwrap();
+        assert_eq!(pointed.index, 2);
+        // A pointer on a header anchors on the first item in view instead.
+        let on_header = placed
+            .capture_anchor(count, 160.0, 300.0, (40.0, 10.0), None)
+            .unwrap();
+        assert_eq!(on_header.index, 2);
+        let selected = placed
+            .capture_anchor(count, 0.0, 400.0, (40.0, 40.0), Some(5))
+            .unwrap();
+        assert_eq!(selected.index, 5);
+        assert_eq!(
+            placed.capture_anchor(0, 0.0, 400.0, (40.0, 40.0), None),
+            None
+        );
     }
 
     fn bands(heights: &[f32]) -> Vec<ItemBand> {

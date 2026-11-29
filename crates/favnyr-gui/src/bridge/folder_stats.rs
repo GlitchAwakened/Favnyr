@@ -208,17 +208,15 @@ fn resort_panel(
             entry.mtime_unix = Some(mtime);
         }
     }
-    rfs::sort_with_secondary(
-        &mut entries,
-        tab.sort.column,
-        tab.sort.order,
-        tab.group_mode,
-        tab.sort.secondary,
-        mtime_offset(),
-    );
+    let sections = effective_sections(tab.group, manual_order);
+    sort_entries(&mut entries, tab.sort, tab.group_mode, sections);
+    // The manual order was excluded above, so the placement mode decides.
+    let colored_folders = tab.group_mode == GroupMode::ColoredFoldersFirst;
+    // Rows hidden by a collapsed section belong to the listing too.
     let mut rows_by_path: HashMap<_, _> = panel
-        .rows_model
-        .iter()
+        .listing(colored_folders)
+        .rows
+        .into_iter()
         .map(|row| (row_path(&row), row))
         .collect();
     // Do not apply an order from a different listing or a changed filter.
@@ -229,16 +227,25 @@ fn resort_panel(
     {
         return false;
     }
-    let mut rows: Vec<_> = entries
+    // Folder dates may have moved folders to another date section.
+    let (sections, tags) = section_runs(&entries, sections.as_ref(), now_unix(), mtime_offset());
+    let rows: Vec<_> = entries
         .iter()
-        .filter_map(|entry| rows_by_path.remove(&entry.path))
+        .zip(tags)
+        .filter_map(|(entry, tag)| {
+            rows_by_path.remove(&entry.path).map(|mut row| {
+                row.section = tag;
+                row
+            })
+        })
         .collect();
-    if tab.group_mode == GroupMode::ColoredFoldersFirst {
-        group_colored_folder_rows(&mut rows);
-    }
     replace_reordered_rows(
         panel,
-        rows,
+        Listing {
+            rows,
+            sections,
+            colored_folders,
+        },
         config.compact_icon_rows_in_preview,
         config.view_item_spacing,
     )

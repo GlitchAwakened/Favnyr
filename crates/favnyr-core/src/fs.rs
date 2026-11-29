@@ -40,9 +40,9 @@ pub enum FileKind {
 /// extension therefore never needs to be added in two places.
 pub const IMAGE_EXTENSIONS: &[&str] = &[
     "af", "afdesign", "afphoto", "afpub", "arw", "avif", "bmp", "cr2", "cr3", "dds", "dng", "exr",
-    "gif", "hdr", "heic", "heif", "ico", "jpeg", "jpg", "nef", "orf", "pam", "pbm", "pgm", "png",
-    "pnm", "ppm", "psd", "qoi", "raf", "raw", "rw2", "srw", "svg", "tga", "tif", "tiff", "webp",
-    "xcf",
+    "gif", "hdr", "heic", "heif", "ico", "jpeg", "jpg", "jxl", "nef", "orf", "pam", "pbm", "pgm",
+    "png", "pnm", "ppm", "psd", "qoi", "raf", "raw", "rw2", "srw", "svg", "tga", "tif", "tiff",
+    "webp", "xcf",
 ];
 
 /// `extension` must be normalized to lowercase, without a dot.
@@ -231,8 +231,10 @@ pub fn unc_server_root(path: &Path) -> Option<String> {
 /// server root whose shares we know how to enumerate. Allows navigating to
 /// `\\HOST`, which `Path::is_dir()` refuses (it's not a folder in the FS sense).
 ///
+/// The server root is recognised first, from the text alone: probing it as a
+/// directory would only wait on the network for an answer that is always no.
 pub fn is_listable(path: &Path) -> bool {
-    path.is_dir() || (cfg!(windows) && unc_server_root(path).is_some())
+    (cfg!(windows) && unc_server_root(path).is_some()) || path.is_dir()
 }
 
 /// "Parent" of a UNC SHARE ROOT: `\\HOST\share` → `\\HOST` (the
@@ -306,6 +308,20 @@ pub fn expand_typed_path(raw: &str) -> PathBuf {
         }
         None => PathBuf::from(expand_variables(raw)),
     }
+}
+
+/// Expands a folder address and treats a bare Windows drive letter as its root.
+/// Command arguments retain their ordinary path semantics through expand_typed_path.
+pub fn expand_typed_folder_path(raw: &str) -> PathBuf {
+    let path = expand_typed_path(raw);
+    #[cfg(windows)]
+    if matches!(path.as_os_str().as_encoded_bytes(), [letter, b':'] if letter.is_ascii_alphabetic())
+    {
+        let mut spelling = path.into_os_string();
+        spelling.push("\\");
+        return PathBuf::from(spelling);
+    }
+    path
 }
 
 /// Splits a leading `~` off, returning the home folder and what followed it.
@@ -522,6 +538,89 @@ pub fn list_dir_counted(path: &Path, include_hidden: bool) -> Result<(Vec<Entry>
     let mut out = Vec::with_capacity(64);
     let hidden = visit_dir_while(path, include_hidden, || false, |entry| out.push(entry))?;
     Ok((out, hidden))
+}
+
+/// The child folders of a folder alone, in natural name order, with the
+/// listing rules of a view: links to folders count, hidden folders follow
+/// `include_hidden`, and a server root lists its shares. This feeds a folder
+/// tree, which has no use for files.
+///
+/// Each child is probed one level down, so the tree knows at once which
+/// rows can unfold and which are leaves. The probe stops at the first folder
+/// it meets; a child that cannot be read keeps its arrow, and the listing a
+/// click would run reports the failure.
+pub fn list_subfolders(
+    path: &Path,
+    include_hidden: bool,
+) -> Result<Vec<crate::foldertree::ChildFolder>> {
+    let mut out = Vec::new();
+    visit_dir_while(
+        path,
+        include_hidden,
+        || false,
+        |entry| {
+            if entry.is_dir {
+                out.push(crate::foldertree::ChildFolder {
+                    has_subfolders: Some(
+                        has_subfolders(&entry.path, include_hidden).unwrap_or(true),
+                    ),
+                    name: entry.name,
+                    path: entry.path,
+                });
+            }
+        },
+    )?;
+    out.sort_by(|left, right| natural_name_order(&left.name, &right.name));
+    Ok(out)
+}
+
+/// The order folder names are listed in: natural, and blind to case so a
+/// capital does not send a name to the far end of the list.
+fn natural_name_order(left: &str, right: &str) -> std::cmp::Ordering {
+    natural_name_cmp(
+        left.to_lowercase().as_bytes(),
+        right.to_lowercase().as_bytes(),
+    )
+}
+
+/// The names of a folder's child folders, in that same order.
+///
+/// The rules of [`list_subfolders`] without the one-level probe it runs to
+/// decide a tree's arrows: a name being spelled out in an address bar has no
+/// arrow to settle, and probing would open one directory per child on every
+/// keystroke.
+pub fn list_subfolder_names(path: &Path, include_hidden: bool) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    visit_dir_while(
+        path,
+        include_hidden,
+        || false,
+        |entry| {
+            if entry.is_dir {
+                out.push(entry.name);
+            }
+        },
+    )?;
+    out.sort_by(|left, right| natural_name_order(left, right));
+    Ok(out)
+}
+
+/// Whether a folder holds at least one child folder, under the rules of
+/// [`list_subfolders`]. The walk stops at the first folder met, so a folder
+/// of files alone is the only one read to its end.
+pub fn has_subfolders(path: &Path, include_hidden: bool) -> Result<bool> {
+    let found = std::cell::Cell::new(false);
+    visit_dir_while(
+        path,
+        include_hidden,
+        || found.get(),
+        |entry| {
+            if entry.is_dir {
+                found.set(true);
+            }
+        },
+    )?;
+    Ok(found.get())
 }
 
 /// Streams a directory with the same metadata and hidden-file rules as listing.
@@ -795,6 +894,113 @@ impl GroupMode {
             _ => return None,
         })
     }
+}
+
+/// Criterion that splits a listing into sections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GroupBy {
+    Name,
+    Kind,
+    Extension,
+    Size,
+    Modified,
+    Created,
+}
+
+impl GroupBy {
+    /// Every criterion in menu order.
+    pub const ALL: [GroupBy; 6] = [
+        GroupBy::Name,
+        GroupBy::Kind,
+        GroupBy::Extension,
+        GroupBy::Size,
+        GroupBy::Modified,
+        GroupBy::Created,
+    ];
+
+    /// The criterion a single command steps to: the next one in menu order,
+    /// the flat listing after the last, the first after the flat listing.
+    pub fn after(current: Option<GroupBy>) -> Option<GroupBy> {
+        match current {
+            None => Some(GroupBy::ALL[0]),
+            Some(by) => GroupBy::ALL
+                .iter()
+                .position(|&candidate| candidate == by)
+                .and_then(|at| GroupBy::ALL.get(at + 1).copied()),
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            GroupBy::Name => "name",
+            GroupBy::Kind => "kind",
+            GroupBy::Extension => "extension",
+            GroupBy::Size => "size",
+            GroupBy::Modified => "modified",
+            GroupBy::Created => "created",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Option<GroupBy> {
+        Some(match s {
+            "name" => GroupBy::Name,
+            "kind" => GroupBy::Kind,
+            "extension" => GroupBy::Extension,
+            "size" => GroupBy::Size,
+            "modified" => GroupBy::Modified,
+            "created" => GroupBy::Created,
+            _ => return None,
+        })
+    }
+
+    /// Sort column reading the same field, when one exists. Sorting on it
+    /// reverses the order of the sections along with the entries inside them.
+    pub fn sort_column(self) -> Option<SortColumn> {
+        match self {
+            GroupBy::Name => Some(SortColumn::Name),
+            GroupBy::Extension => Some(SortColumn::Ext),
+            GroupBy::Size => Some(SortColumn::Size),
+            GroupBy::Modified => Some(SortColumn::Modified),
+            GroupBy::Created => Some(SortColumn::Created),
+            GroupBy::Kind => None,
+        }
+    }
+}
+
+/// How a listing is split into sections. Without a criterion it stays flat
+/// and the two options have no effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<GroupBy>,
+    /// Folders form one section of their own, placed by the `GroupMode`,
+    /// instead of being spread over the criterion's sections.
+    #[serde(default = "default_true")]
+    pub folders_apart: bool,
+    /// Expanding a section collapses every other one.
+    #[serde(default)]
+    pub single_open: bool,
+}
+
+impl Default for GroupSettings {
+    fn default() -> Self {
+        Self {
+            by: None,
+            folders_apart: true,
+            single_open: false,
+        }
+    }
+}
+
+impl GroupSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Sorts in place according to the criterion (`column` + `order`) and the
@@ -1371,6 +1577,245 @@ fn civil_from_days(days: i64) -> (i32, u32, u32) {
     (y as i32, m, d)
 }
 
+/// First character of a name, as a section. Letters are compared by their
+/// upper-case code point, which keeps every script together without naming
+/// any; only the initials present in a folder become sections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Initial {
+    Digits,
+    Letter(char),
+    Other,
+}
+
+/// Extension of a file, as a section. A file without one is listed after
+/// every named extension rather than first, where an empty string would sort.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ExtensionKey {
+    Named(String),
+    Missing,
+}
+
+/// Section an entry belongs to. The derived order is the display order of
+/// the sections of one criterion; `Folders` and `Unknown` are placed by the
+/// sectioning pass, not by this order.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SectionKey {
+    /// Every folder, when folders are kept apart from the criterion.
+    Folders,
+    Initial(Initial),
+    /// Display rank of a kind, see `kind_rank`.
+    Kind(u8),
+    Extension(ExtensionKey),
+    /// Index of a size tranche, see `size_bucket`.
+    Size(u8),
+    /// Index of a date tranche, see `date_bucket`.
+    Date(u8),
+    /// The criterion's value is missing for this entry.
+    Unknown,
+}
+
+/// Display rank of a kind when a listing is sectioned by kind: folders first,
+/// then the recognised kinds in alphabetical order, then plain files, whose
+/// section gathers everything the classification did not recognise.
+pub fn kind_rank(kind: FileKind) -> u8 {
+    match kind {
+        FileKind::Folder => 0,
+        FileKind::Application => 1,
+        FileKind::Archive => 2,
+        FileKind::Audio => 3,
+        FileKind::Config => 4,
+        FileKind::Document => 5,
+        FileKind::Image => 6,
+        FileKind::Video => 7,
+        FileKind::File => 8,
+    }
+}
+
+/// Inverse of `kind_rank`, for naming a kind section.
+pub fn kind_from_rank(rank: u8) -> FileKind {
+    match rank {
+        0 => FileKind::Folder,
+        1 => FileKind::Application,
+        2 => FileKind::Archive,
+        3 => FileKind::Audio,
+        4 => FileKind::Config,
+        5 => FileKind::Document,
+        6 => FileKind::Image,
+        7 => FileKind::Video,
+        _ => FileKind::File,
+    }
+}
+
+/// Number of size tranches, indices `0..SIZE_BUCKETS`.
+pub const SIZE_BUCKETS: u8 = 7;
+
+/// Size tranche of a file. Bounds use the same binary units as the displayed
+/// sizes: empty, then below 16 KB, 1 MB, 128 MB, 1 GB and 4 GB, then beyond.
+pub fn size_bucket(bytes: u64) -> u8 {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    const GB: u64 = 1024 * MB;
+    match bytes {
+        0 => 0,
+        b if b < 16 * KB => 1,
+        b if b < MB => 2,
+        b if b < 128 * MB => 3,
+        b if b < GB => 4,
+        b if b < 4 * GB => 5,
+        _ => 6,
+    }
+}
+
+/// Number of date tranches, indices `0..DATE_BUCKETS`.
+pub const DATE_BUCKETS: u8 = 7;
+
+/// Date tranche of a stamp, on the local civil day: today, yesterday, the
+/// last 7 days, the last 30 days, earlier this year, last year, long ago.
+/// Calendar weeks are avoided on purpose, their first day depending on the
+/// locale. A stamp ahead of the clock counts as today.
+pub fn date_bucket(stamp_unix: i64, now_unix: i64, offset_secs: i64) -> u8 {
+    let day = stamp_unix.saturating_add(offset_secs).div_euclid(86_400);
+    let today = now_unix.saturating_add(offset_secs).div_euclid(86_400);
+    let ago = today - day;
+    if ago <= 0 {
+        0
+    } else if ago == 1 {
+        1
+    } else if ago < 7 {
+        2
+    } else if ago < 30 {
+        3
+    } else {
+        let (year, _, _) = civil_from_days(day);
+        let (this_year, _, _) = civil_from_days(today);
+        if year == this_year {
+            4
+        } else if year + 1 == this_year {
+            5
+        } else {
+            6
+        }
+    }
+}
+
+fn initial_of(name: &str) -> Initial {
+    let Some(first) = name.chars().next() else {
+        return Initial::Other;
+    };
+    if first.is_numeric() {
+        Initial::Digits
+    } else if first.is_alphabetic() {
+        Initial::Letter(first.to_uppercase().next().unwrap_or(first))
+    } else {
+        Initial::Other
+    }
+}
+
+/// Section of an entry under a criterion. Folders have no extension of their
+/// own, so sectioning by extension always keeps them apart, whatever the
+/// option says.
+fn section_of(
+    entry: &Entry,
+    by: GroupBy,
+    folders_apart: bool,
+    now_unix: i64,
+    offset_secs: i64,
+) -> SectionKey {
+    if entry.is_dir && (folders_apart || by == GroupBy::Extension) {
+        return SectionKey::Folders;
+    }
+    match by {
+        GroupBy::Name => SectionKey::Initial(initial_of(&entry.name)),
+        GroupBy::Kind => SectionKey::Kind(kind_rank(entry.kind)),
+        GroupBy::Extension => {
+            let ext = ops::ext_of(&entry.name);
+            SectionKey::Extension(if ext.is_empty() {
+                ExtensionKey::Missing
+            } else {
+                ExtensionKey::Named(ext)
+            })
+        }
+        GroupBy::Size => entry.size_bytes.map_or(SectionKey::Unknown, |bytes| {
+            SectionKey::Size(size_bucket(bytes))
+        }),
+        GroupBy::Modified => entry.mtime_unix.map_or(SectionKey::Unknown, |stamp| {
+            SectionKey::Date(date_bucket(stamp, now_unix, offset_secs))
+        }),
+        GroupBy::Created => entry.created_unix.map_or(SectionKey::Unknown, |stamp| {
+            SectionKey::Date(date_bucket(stamp, now_unix, offset_secs))
+        }),
+    }
+}
+
+/// Section of an entry under `settings`, or `None` for a flat listing.
+pub fn section_key(
+    entry: &Entry,
+    settings: &GroupSettings,
+    now_unix: i64,
+    offset_secs: i64,
+) -> Option<SectionKey> {
+    settings
+        .by
+        .map(|by| section_of(entry, by, settings.folders_apart, now_unix, offset_secs))
+}
+
+/// Leading key of the sectioning pass. Folders kept apart and unknown values
+/// sit in fixed tiers; only the criterion's own sections follow the sort
+/// direction, and only when the sort reads the same field.
+#[derive(PartialEq, Eq)]
+struct SectionRank {
+    tier: u8,
+    key: SectionKey,
+    reverse: bool,
+}
+
+impl Ord for SectionRank {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.tier.cmp(&other.tier).then_with(|| {
+            let order = self.key.cmp(&other.key);
+            if self.reverse { order.reverse() } else { order }
+        })
+    }
+}
+
+impl PartialOrd for SectionRank {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Gathers a sorted listing into sections. A stable pass over entries that
+/// `sort` or `sort_with_secondary` already ordered: inside a section the
+/// folder rank, the criterion and the secondary criterion keep their effect
+/// untouched, and the sections themselves line up in display order. Does
+/// nothing without a criterion.
+pub fn group_sections(
+    entries: &mut [Entry],
+    settings: &GroupSettings,
+    column: SortColumn,
+    order: SortOrder,
+    group: GroupMode,
+    now_unix: i64,
+    offset_secs: i64,
+) {
+    let Some(by) = settings.by else {
+        return;
+    };
+    let reverse =
+        matches!(order, SortOrder::Desc) && by.sort_column().is_some_and(|c| c.same_field(column));
+    let folders_trail = matches!(group, GroupMode::FilesFirst);
+    entries.sort_by_cached_key(|entry| {
+        let key = section_of(entry, by, settings.folders_apart, now_unix, offset_secs);
+        let tier = match key {
+            SectionKey::Folders if folders_trail => 3,
+            SectionKey::Folders => 0,
+            SectionKey::Unknown => 2,
+            _ => 1,
+        };
+        SectionRank { tier, key, reverse }
+    });
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -1444,6 +1889,43 @@ mod tests {
             "/home/someone/Documents"
         };
         assert_eq!(expand_typed_path(typed), PathBuf::from(typed));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn typed_folder_addresses_complete_only_bare_drive_roots() {
+        for letter in ['R', 'r', 'Q', 'q'] {
+            let typed = format!("{letter}:");
+            let normalized = expand_typed_folder_path(&typed);
+            assert_eq!(normalized, PathBuf::from(format!("{letter}:\\")));
+            assert!(normalized.is_absolute());
+            assert_eq!(
+                normalized.join("File01.txt"),
+                PathBuf::from(format!("{letter}:\\File01.txt"))
+            );
+            assert_eq!(expand_typed_path(&typed), PathBuf::from(typed));
+        }
+        for typed in [
+            r"R:\",
+            "R:/",
+            r"R:\folder01",
+            "R:folder01",
+            r"\\server01\folder01",
+            "folder01",
+            "1:",
+            "RR:",
+            ":",
+        ] {
+            assert_eq!(expand_typed_folder_path(typed), PathBuf::from(typed));
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn typed_folder_addresses_preserve_colons_on_other_platforms() {
+        for typed in ["R:", "r:", "R:folder01", "folder01", "/folder01"] {
+            assert_eq!(expand_typed_folder_path(typed), PathBuf::from(typed));
+        }
     }
 
     #[test]
@@ -2241,6 +2723,357 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[test]
+    fn size_buckets_split_at_the_displayed_unit_bounds() {
+        const KB: u64 = 1024;
+        const MB: u64 = 1024 * KB;
+        const GB: u64 = 1024 * MB;
+        assert_eq!(size_bucket(0), 0);
+        assert_eq!(size_bucket(1), 1);
+        assert_eq!(size_bucket(16 * KB - 1), 1);
+        assert_eq!(size_bucket(16 * KB), 2);
+        assert_eq!(size_bucket(MB - 1), 2);
+        assert_eq!(size_bucket(MB), 3);
+        assert_eq!(size_bucket(128 * MB - 1), 3);
+        assert_eq!(size_bucket(128 * MB), 4);
+        assert_eq!(size_bucket(GB - 1), 4);
+        assert_eq!(size_bucket(GB), 5);
+        assert_eq!(size_bucket(4 * GB - 1), 5);
+        assert_eq!(size_bucket(4 * GB), 6);
+        assert_eq!(size_bucket(u64::MAX), SIZE_BUCKETS - 1);
+    }
+
+    #[test]
+    fn date_buckets_follow_the_local_civil_day() {
+        // 2024-06-15 12:00 UTC.
+        const NOW: i64 = 1_718_452_800;
+        const DAY: i64 = 86_400;
+        assert_eq!(date_bucket(NOW - 3600, NOW, 0), 0);
+        assert_eq!(date_bucket(NOW + 3600, NOW, 0), 0);
+        assert_eq!(date_bucket(NOW - DAY, NOW, 0), 1);
+        assert_eq!(date_bucket(NOW - 6 * DAY, NOW, 0), 2);
+        assert_eq!(date_bucket(NOW - 7 * DAY, NOW, 0), 3);
+        assert_eq!(date_bucket(NOW - 29 * DAY, NOW, 0), 3);
+        // Thirty days back lands in May of the same year.
+        assert_eq!(date_bucket(NOW - 30 * DAY, NOW, 0), 4);
+        // 2023-12-31 12:00 UTC.
+        assert_eq!(date_bucket(1_704_024_000, NOW, 0), 5);
+        // 2022-06-15 12:00 UTC.
+        assert_eq!(date_bucket(1_655_294_400, NOW, 0), 6);
+        assert_eq!(date_bucket(1_655_294_400, NOW, 0), DATE_BUCKETS - 1);
+        // 23:30 UTC the day before: yesterday in UTC, today one hour east.
+        let late = NOW - 12 * 3600 - 30 * 60;
+        assert_eq!(date_bucket(late, NOW, 0), 1);
+        assert_eq!(date_bucket(late, NOW, 3600), 0);
+    }
+
+    #[test]
+    fn stepping_through_the_criteria_visits_each_once_and_returns_flat() {
+        let mut current = None;
+        let mut visited = Vec::new();
+        for _ in 0..GroupBy::ALL.len() {
+            current = GroupBy::after(current);
+            visited.push(current.expect("a criterion follows"));
+        }
+        assert_eq!(visited, GroupBy::ALL);
+        assert_eq!(GroupBy::after(current), None);
+        assert_eq!(GroupBy::after(None), Some(GroupBy::Name));
+    }
+
+    #[test]
+    fn name_initials_keep_every_script_and_separate_digits_and_symbols() {
+        assert_eq!(initial_of("alpha"), Initial::Letter('A'));
+        assert_eq!(initial_of("Bravo"), Initial::Letter('B'));
+        assert_eq!(initial_of("1file"), Initial::Digits);
+        assert_eq!(initial_of("_draft"), Initial::Other);
+        assert_eq!(initial_of(".config"), Initial::Other);
+        // An accent and a script of its own both yield their own capital.
+        assert_eq!(initial_of("été"), Initial::Letter('É'));
+        assert_eq!(initial_of("яблоко"), Initial::Letter('Я'));
+        assert_eq!(initial_of(""), Initial::Other);
+        assert!(Initial::Digits < Initial::Letter('A'));
+        assert!(Initial::Letter('Z') < Initial::Other);
+    }
+
+    #[test]
+    fn group_settings_default_is_flat_and_keeps_folders_apart() {
+        let settings = GroupSettings::default();
+        assert!(settings.is_default());
+        assert_eq!(settings.by, None);
+        assert!(settings.folders_apart);
+        assert!(!settings.single_open);
+        assert!(
+            !GroupSettings {
+                by: Some(GroupBy::Size),
+                ..settings
+            }
+            .is_default()
+        );
+        for by in [
+            GroupBy::Name,
+            GroupBy::Kind,
+            GroupBy::Extension,
+            GroupBy::Size,
+            GroupBy::Modified,
+            GroupBy::Created,
+        ] {
+            assert_eq!(GroupBy::from_code(by.code()), Some(by));
+        }
+        assert_eq!(GroupBy::from_code("age"), None);
+    }
+
+    #[test]
+    fn sections_gather_entries_without_disturbing_the_order_inside_them() {
+        const MB: u64 = 1024 * 1024;
+        let mut v = vec![
+            sized_entry("delta.bin", 5 * MB),
+            sized_entry("alpha.bin", 0),
+            sized_entry("charlie.bin", 2 * MB),
+            sized_entry("bravo.bin", 10),
+            make_entry("folder01", true),
+        ];
+        let settings = GroupSettings {
+            by: Some(GroupBy::Size),
+            folders_apart: false,
+            ..Default::default()
+        };
+        sort(
+            &mut v,
+            SortColumn::Name,
+            SortOrder::Asc,
+            GroupMode::FoldersFirst,
+        );
+        group_sections(
+            &mut v,
+            &settings,
+            SortColumn::Name,
+            SortOrder::Asc,
+            GroupMode::FoldersFirst,
+            0,
+            0,
+        );
+        // Tranches in order, names in sort order inside each, and the folder
+        // without a size last.
+        assert_eq!(
+            names(&v),
+            [
+                "alpha.bin",
+                "bravo.bin",
+                "charlie.bin",
+                "delta.bin",
+                "folder01"
+            ]
+        );
+        // Kept apart, folders lead under folders-first and trail under
+        // files-first.
+        let apart = GroupSettings {
+            folders_apart: true,
+            ..settings
+        };
+        group_sections(
+            &mut v,
+            &apart,
+            SortColumn::Name,
+            SortOrder::Asc,
+            GroupMode::FoldersFirst,
+            0,
+            0,
+        );
+        assert_eq!(v[0].name, "folder01");
+        group_sections(
+            &mut v,
+            &apart,
+            SortColumn::Name,
+            SortOrder::Asc,
+            GroupMode::FilesFirst,
+            0,
+            0,
+        );
+        assert_eq!(v[4].name, "folder01");
+    }
+
+    #[test]
+    fn sections_follow_the_sort_direction_only_when_it_reads_the_same_field() {
+        const MB: u64 = 1024 * 1024;
+        let mut v = vec![
+            sized_entry("a.bin", 0),
+            sized_entry("b.bin", 2 * MB),
+            sized_entry("c.bin", 10),
+        ];
+        let settings = GroupSettings {
+            by: Some(GroupBy::Size),
+            ..Default::default()
+        };
+        // Sorting by size descending reverses the tranches too.
+        sort(&mut v, SortColumn::Size, SortOrder::Desc, GroupMode::Mixed);
+        group_sections(
+            &mut v,
+            &settings,
+            SortColumn::Size,
+            SortOrder::Desc,
+            GroupMode::Mixed,
+            0,
+            0,
+        );
+        assert_eq!(names(&v), ["b.bin", "c.bin", "a.bin"]);
+        // Sorting by name descending reverses names, never the tranches.
+        sort(&mut v, SortColumn::Name, SortOrder::Desc, GroupMode::Mixed);
+        group_sections(
+            &mut v,
+            &settings,
+            SortColumn::Name,
+            SortOrder::Desc,
+            GroupMode::Mixed,
+            0,
+            0,
+        );
+        assert_eq!(names(&v), ["a.bin", "c.bin", "b.bin"]);
+    }
+
+    #[test]
+    fn extension_sections_list_missing_last_and_always_keep_folders_apart() {
+        let mut v = vec![
+            make_entry("notes", false),
+            make_entry("photo.PNG", false),
+            make_entry("archive.tar.gz", false),
+            make_entry("my.folder", true),
+        ];
+        let settings = GroupSettings {
+            by: Some(GroupBy::Extension),
+            folders_apart: false,
+            ..Default::default()
+        };
+        sort(&mut v, SortColumn::Name, SortOrder::Asc, GroupMode::Mixed);
+        group_sections(
+            &mut v,
+            &settings,
+            SortColumn::Name,
+            SortOrder::Asc,
+            GroupMode::Mixed,
+            0,
+            0,
+        );
+        assert_eq!(
+            names(&v),
+            ["my.folder", "archive.tar.gz", "photo.PNG", "notes"]
+        );
+        assert_eq!(
+            section_key(&v[0], &settings, 0, 0),
+            Some(SectionKey::Folders)
+        );
+        assert_eq!(
+            section_key(&v[1], &settings, 0, 0),
+            Some(SectionKey::Extension(ExtensionKey::Named("gz".into())))
+        );
+        assert_eq!(
+            section_key(&v[3], &settings, 0, 0),
+            Some(SectionKey::Extension(ExtensionKey::Missing))
+        );
+    }
+
+    #[test]
+    fn kind_sections_rank_recognised_kinds_before_plain_files() {
+        let mut v = vec![
+            make_entry("readme.txt", false),
+            make_entry("clip.mp4", false),
+            make_entry("data.bin", false),
+            make_entry("folder01", true),
+        ];
+        for entry in &mut v {
+            entry.kind = classify_kind(Some(&ops::ext_of(&entry.name)), entry.is_dir);
+        }
+        let settings = GroupSettings {
+            by: Some(GroupBy::Kind),
+            folders_apart: false,
+            ..Default::default()
+        };
+        sort(&mut v, SortColumn::Name, SortOrder::Asc, GroupMode::Mixed);
+        group_sections(
+            &mut v,
+            &settings,
+            SortColumn::Name,
+            SortOrder::Asc,
+            GroupMode::Mixed,
+            0,
+            0,
+        );
+        assert_eq!(
+            names(&v),
+            ["folder01", "readme.txt", "clip.mp4", "data.bin"]
+        );
+        for rank in 0..9 {
+            assert_eq!(kind_rank(kind_from_rank(rank)), rank);
+        }
+    }
+
+    #[test]
+    fn date_sections_put_undated_entries_last_and_share_the_age_field() {
+        const NOW: i64 = 1_718_452_800;
+        let mut v = vec![
+            Entry {
+                mtime_unix: Some(NOW - 40 * 86_400),
+                ..make_entry("old.txt", false)
+            },
+            Entry {
+                mtime_unix: None,
+                ..make_entry("undated.txt", false)
+            },
+            Entry {
+                mtime_unix: Some(NOW - 60),
+                ..make_entry("fresh.txt", false)
+            },
+        ];
+        let settings = GroupSettings {
+            by: Some(GroupBy::Modified),
+            ..Default::default()
+        };
+        sort(&mut v, SortColumn::Name, SortOrder::Asc, GroupMode::Mixed);
+        group_sections(
+            &mut v,
+            &settings,
+            SortColumn::Name,
+            SortOrder::Asc,
+            GroupMode::Mixed,
+            NOW,
+            0,
+        );
+        assert_eq!(names(&v), ["fresh.txt", "old.txt", "undated.txt"]);
+        // Sorting by age reads the modification date, so it reverses the
+        // tranches; the undated entry stays last either way.
+        sort(&mut v, SortColumn::Age, SortOrder::Desc, GroupMode::Mixed);
+        group_sections(
+            &mut v,
+            &settings,
+            SortColumn::Age,
+            SortOrder::Desc,
+            GroupMode::Mixed,
+            NOW,
+            0,
+        );
+        assert_eq!(names(&v), ["old.txt", "fresh.txt", "undated.txt"]);
+    }
+
+    #[test]
+    fn a_flat_setting_leaves_the_order_untouched() {
+        let mut v = vec![sized_entry("b.bin", 5), sized_entry("a.bin", 1)];
+        sort(&mut v, SortColumn::Name, SortOrder::Asc, GroupMode::Mixed);
+        group_sections(
+            &mut v,
+            &GroupSettings::default(),
+            SortColumn::Name,
+            SortOrder::Asc,
+            GroupMode::Mixed,
+            0,
+            0,
+        );
+        assert_eq!(names(&v), ["a.bin", "b.bin"]);
+        assert_eq!(section_key(&v[0], &GroupSettings::default(), 0, 0), None);
+    }
+
+    fn names(entries: &[Entry]) -> Vec<&str> {
+        entries.iter().map(|e| e.name.as_str()).collect()
+    }
+
     fn make_entry(name: &str, is_dir: bool) -> Entry {
         Entry {
             name: name.into(),
@@ -2284,5 +3117,50 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0)
+    }
+
+    #[test]
+    fn subfolder_listing_keeps_folders_only_in_natural_order() {
+        let base = std::env::temp_dir().join(format!("favnyr-subfolders-{}", nano()));
+        for folder in ["folder10", "folder2/sub01", "Folder1", ".hidden01"] {
+            std::fs::create_dir_all(base.join(folder)).unwrap();
+        }
+        std::fs::write(base.join("my_file.txt"), b"x").unwrap();
+        std::fs::write(base.join("Folder1/my_file.txt"), b"x").unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let hidden = std::process::Command::new("attrib")
+                .arg("+H")
+                .arg(base.join(".hidden01"))
+                .creation_flags(0x0800_0000)
+                .status()
+                .unwrap();
+            assert!(hidden.success());
+        }
+        let shown: Vec<String> = list_subfolders(&base, false)
+            .unwrap()
+            .into_iter()
+            .map(|child| child.name)
+            .collect();
+        assert_eq!(shown, ["Folder1", "folder2", "folder10"]);
+        let all: Vec<String> = list_subfolders(&base, true)
+            .unwrap()
+            .into_iter()
+            .map(|child| child.name)
+            .collect();
+        assert_eq!(all, [".hidden01", "Folder1", "folder2", "folder10"]);
+        let children = list_subfolders(&base, false).unwrap();
+        assert_eq!(children[0].path, base.join("Folder1"));
+        // Only the folder with a folder of its own can unfold: a folder of
+        // files alone and an empty one are leaves.
+        let unfoldable: Vec<Option<bool>> =
+            children.iter().map(|child| child.has_subfolders).collect();
+        assert_eq!(unfoldable, [Some(false), Some(true), Some(false)]);
+        assert!(has_subfolders(&base, false).unwrap());
+        assert!(!has_subfolders(&base.join("Folder1"), false).unwrap());
+        assert!(list_subfolders(&base.join("missing"), false).is_err());
+        assert!(has_subfolders(&base.join("missing"), false).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

@@ -42,6 +42,7 @@ pub(super) fn pending(state: &AppState) -> bool {
 /// Return true only when the native close request may hide the window.
 pub(super) fn request(window: &MainWindow, state: &AppState) -> bool {
     if !pending(state) {
+        preview::close_floating(&state.preview);
         return true;
     }
     if state.shutdown.phase.get() == Phase::Idle {
@@ -55,6 +56,7 @@ pub(super) fn request(window: &MainWindow, state: &AppState) -> bool {
 
 fn hide(window: &MainWindow, state: &AppState) {
     state.shutdown.timer.stop();
+    preview::close_floating(&state.preview);
     if let Err(error) = window.window().hide() {
         error!(%error, "cannot close application window");
         stay(window, state);

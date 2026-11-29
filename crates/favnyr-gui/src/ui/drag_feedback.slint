@@ -1,0 +1,45 @@
+import { Theme, Tokens } from "theme.slint";
+import { Strings } from "strings.slint";
+
+// Shared cursor feedback. Bookmarking takes priority over the source action;
+// a rejected destination keeps only the compact prohibition icon.
+export component DragFeedback inherits Rectangle {
+    in property <bool> over-favorites;
+    in property <bool> forbidden;
+    in property <image> action-icon;
+    in property <string> action-label;
+    in property <brush> action-color: Theme.accent-background;
+    in property <int> count: 1;
+    width: feedback-row.preferred-width + 18px;
+    height: 26px;
+    border-radius: 7px;
+    background: root.over-favorites ? Theme.accent-background
+        : root.forbidden ? Tokens.danger : root.action-color;
+    drop-shadow-blur: 10px;
+    drop-shadow-color: Theme.shadow.with-alpha(0.35);
+    feedback-row := HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
+        spacing: 7px;
+        Rectangle {
+            width: 15px;
+            Image {
+                width: 15px; height: 15px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                source: root.over-favorites ? @image-url("../../assets/icons/bookmark.svg")
+                    : root.forbidden ? @image-url("../../assets/icons/no-drop.svg") : root.action-icon;
+                colorize: Theme.accent-foreground;
+            }
+        }
+        if root.over-favorites || !root.forbidden: Text {
+            text: (root.over-favorites ? Strings.drop-favorite : root.action-label)
+                + (root.count > 1 ? " (" + root.count + ")" : "");
+            max-width: 300px;
+            overflow: elide;
+            font-size: 11px;
+            color: Theme.accent-foreground;
+            vertical-alignment: center;
+        }
+    }
+}

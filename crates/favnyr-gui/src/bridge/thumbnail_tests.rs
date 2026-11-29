@@ -81,15 +81,18 @@ fn rebuilding_rows_preserves_cached_preview_geometry_and_respects_invalidation()
         now_unix: 0,
         big_icon: false,
         grid: false,
-        zoom: THUMB_DEFAULT_ZOOM,
         compact_icon_rows: true,
-        item_spacing: 0,
-        group_mode: GroupMode::Mixed,
+        colored_folders: false,
+        sections: None,
         annotations: &annotations,
         thumb_cache: Some(&cache),
     };
+    // Conversion decides whether a row reserves preview room; the layout
+    // that follows turns that decision into a height.
     let build = |entry: &Entry| {
-        entries_to_rows(std::slice::from_ref(entry), "folder01", &context).remove(0)
+        let mut listing = entries_to_rows(std::slice::from_ref(entry), "folder01", &context);
+        layout_rows(&mut listing.rows, THUMB_DEFAULT_ZOOM, true, 0);
+        listing.rows.remove(0)
     };
     assert_eq!(build(&entry).visual_h, 28.0);
     cache

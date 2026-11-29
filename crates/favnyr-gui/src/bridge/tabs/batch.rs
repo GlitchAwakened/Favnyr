@@ -9,8 +9,15 @@ pub(in crate::bridge) struct Batch {
     pub owner: BookId,
     pub ids: Vec<TabId>,
     pub active: TabId,
-    /// Complete groups and their frozen membership, including hidden children.
+    /// Groups travelling as a whole, with their frozen membership, hidden
+    /// children included. Only a group grabbed as one, by its header or a
+    /// group selection, travels: tabs grabbed on their own leave their group
+    /// even when they are all that remains of it, and the emptied group goes.
     pub(super) groups: Vec<(String, Vec<TabId>)>,
+    /// The moved tabs were the user's selection, which stays selected where
+    /// it lands. A tab or a group grabbed on its own leaves no selection
+    /// behind: its destination keeps the usual one, its active tab alone.
+    reselect: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -69,24 +76,21 @@ pub(in crate::bridge) fn insert(
 
 impl Batch {
     pub fn capture(book: &TabBook, index: usize, group: Option<&str>) -> Option<Self> {
-        let ids: Vec<_> = if let Some(id) = group {
+        let (ids, reselect): (Vec<_>, bool) = if let Some(id) = group {
             book.groups.get(id)?;
             if book.group_selected(id) {
-                book.selected_ids()
+                (book.selected_ids(), true)
             } else {
-                book.tabs
+                let members = book
+                    .tabs
                     .iter()
                     .filter(|t| t.tab_group_id.as_deref() == Some(id))
                     .map(|t| t.id)
-                    .collect()
+                    .collect();
+                (members, false)
             }
         } else {
-            let tab = book.tabs.get(index)?;
-            if book.selected(tab.id) {
-                book.selected_ids()
-            } else {
-                vec![tab.id]
-            }
+            book.targets_of(index)?
         };
         let grabbed = if let Some(id) = group {
             book.tabs
@@ -97,16 +101,35 @@ impl Batch {
             book.tabs.get(index)?.id
         };
         let active = book.tabs.get(book.active)?.id;
-        Some(Self::from_ids(book, ids, active, grabbed))
+        // A selection carries the groups selected as groups; a header carries
+        // its own group; a tab grabbed on its own carries none.
+        let travels = |candidate: &str| {
+            (reselect && book.group_selected(candidate)) || group == Some(candidate)
+        };
+        Some(Self::from_ids(
+            book, ids, active, grabbed, reselect, &travels,
+        ))
     }
 
-    fn from_ids(book: &TabBook, ids: Vec<TabId>, active: TabId, grabbed: TabId) -> Self {
+    fn from_ids(
+        book: &TabBook,
+        ids: Vec<TabId>,
+        active: TabId,
+        grabbed: TabId,
+        reselect: bool,
+        travels: &dyn Fn(&str) -> bool,
+    ) -> Self {
         let chosen: HashSet<_> = ids.iter().copied().collect();
+        // Only the members of travelling groups are offered, so a group that
+        // is complete merely because its last tab was grabbed stays behind.
         let indices: Vec<_> = book
             .tabs
             .iter()
             .enumerate()
-            .filter_map(|(i, tab)| chosen.contains(&tab.id).then_some(i))
+            .filter_map(|(i, tab)| {
+                (chosen.contains(&tab.id) && tab.tab_group_id.as_deref().is_some_and(travels))
+                    .then_some(i)
+            })
             .collect();
         let groups = book
             .groups
@@ -132,9 +155,11 @@ impl Batch {
             },
             ids,
             groups,
+            reselect,
         }
     }
 
+    /// A whole view moves with every one of its groups.
     pub fn all(book: &TabBook) -> Option<Self> {
         let active = book.tabs.get(book.active)?.id;
         Some(Self::from_ids(
@@ -142,24 +167,33 @@ impl Batch {
             book.tabs.iter().map(|t| t.id).collect(),
             active,
             active,
+            true,
+            &|_| true,
         ))
     }
 
     pub fn contains_group(&self, book: &TabBook, id: &str) -> bool {
-        self.owner == book.identity && self.groups.iter().any(|(group, _)| group == id)
+        self.owner == book.identity && self.travels(id)
+    }
+
+    fn travels(&self, id: &str) -> bool {
+        self.groups.iter().any(|(group, _)| group == id)
     }
 
     fn select_result(&self, book: &mut TabBook, groups: &[String]) {
-        if groups.is_empty() {
+        if !self.reselect {
+            book.reset_selection();
+        } else if groups.is_empty() {
             book.select_ids(&self.ids);
         } else {
             book.select_batch(&self.ids, groups);
         }
     }
 
+    /// One tab on its own, which leaves its group wherever it goes.
     pub fn single(book: &TabBook, index: usize) -> Option<Self> {
         let id = book.tabs.get(index)?.id;
-        Some(Self::from_ids(book, vec![id], id, id))
+        Some(Self::from_ids(book, vec![id], id, id, true, &|_| false))
     }
 
     pub fn indices(&self, book: &TabBook) -> Result<Vec<usize>, GroupError> {
@@ -193,15 +227,43 @@ impl Batch {
         Ok(indices)
     }
 
+    /// The travelling groups, as they stand in `book`.
     pub fn complete_groups(&self, book: &TabBook) -> TabGroups {
         let chosen: HashSet<_> = self.ids.iter().copied().collect();
         let indices: Vec<_> = book
             .tabs
             .iter()
             .enumerate()
-            .filter_map(|(i, t)| chosen.contains(&t.id).then_some(i))
+            .filter_map(|(i, t)| {
+                (chosen.contains(&t.id)
+                    && t.tab_group_id.as_deref().is_some_and(|id| self.travels(id)))
+                .then_some(i)
+            })
             .collect();
         book.groups.complete_subset(&book.tabs, &indices)
+    }
+
+    /// Takes the grabbed tabs out of every group that does not travel with
+    /// them. Only for a destination outside any group, where they would lose
+    /// a partial group anyway: this extends it to the group they empty.
+    fn release_from_groups(&self, book: &mut TabBook) -> bool {
+        let chosen: HashSet<_> = self.ids.iter().copied().collect();
+        let mut released = false;
+        for tab in &mut book.tabs {
+            if chosen.contains(&tab.id)
+                && tab
+                    .tab_group_id
+                    .as_deref()
+                    .is_some_and(|id| !self.travels(id))
+            {
+                tab.tab_group_id = None;
+                released = true;
+            }
+        }
+        if released {
+            book.groups.normalize(&mut book.tabs);
+        }
+        released
     }
 
     /// Resolve every frozen tab before exposing its path to a bookmark action.
@@ -232,7 +294,8 @@ impl Batch {
             book.groups
                 .join_at(&mut book.tabs, &mut book.active, &indices, id, gap)?
         } else {
-            book.move_tabs(&self.ids, gap)
+            let released = self.release_from_groups(book);
+            book.move_tabs(&self.ids, gap) || released
         };
         let retained: Vec<_> = self
             .groups

@@ -1,0 +1,22 @@
+// Exact file geometry shared by explorer views and selection dialogs.
+// Delegates are positioned by their logical item index, never estimated by a list.
+export component FileViewport inherits Flickable {
+    in property <length> extent;
+    callback viewport-changed();
+    content-width: self.width;
+    content-height: max(self.height, root.extent);
+    interactive: false;
+    changed content-y => { root.viewport-changed(); }
+    public function scroll-by(delta: length) {
+        root.content-y = clamp(root.content-y + delta, min(0px, root.height - root.extent), 0px);
+    }
+    public function reset() { root.content-y = 0px; }
+    public function reveal(top: length, height: length) {
+        if top < -root.content-y { root.content-y = -top; }
+        else if top + height > -root.content-y + root.height {
+            root.content-y = root.height - top - height;
+        }
+        root.scroll-by(0px);
+    }
+    @children
+}

@@ -2,8 +2,54 @@ use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition};
 
 slint::slint! {
-    import { TabItem, TabBarEntry } from "src/ui/tabs.slint";
+    import { TabItem, TabBarEntry, TabStripActions } from "src/ui/tabs.slint";
     import { TabGroupEditor } from "src/ui/tab_groups.slint";
+    import { TabInfo } from "src/ui/types.slint";
+    export component TabStripActionsHarness inherits Window {
+        width: 700px; height: 80px;
+        in property <[TabInfo]> tabs;
+        in property <length> strip-width: 600px;
+        in property <bool> overlay-open;
+        in-out property <length> scroll-x <=> flick.content-x;
+        out property <length> actions-x: actions.x;
+        out property <length> actions-width: actions.width;
+        out property <length> tab-viewport-width: actions.viewport-width;
+        out property <length> tabs-extent: actions.tabs-extent;
+        out property <length> scroll-limit: min(0px, flick.width - flick.content-width);
+        out property <bool> overflowing: actions.overflowing;
+        out property <int> creations;
+        out property <int> tab-clicks;
+        out property <int> wheel-steps;
+        callback scroll-target(bool, length, length) -> length;
+        changed scroll-limit => { flick.content-x = flick.content-x.clamp(root.scroll-limit, 0px); }
+        Rectangle {
+            x: 10px; y: 10px; width: root.strip-width; height: 26px; clip: true;
+            flick := Flickable {
+                x: 0px; y: 0px; width: parent.width; height: parent.height;
+                content-width: max(self.width, actions.tabs-extent + actions.width);
+                content-height: self.height; interactive: false;
+                HorizontalLayout {
+                    spacing: 2px; alignment: start;
+                    for tab in root.tabs: TabBarEntry {
+                        entry: tab;
+                        clicked => { root.tab-clicks += 1; }
+                        group-toggle => { root.tab-clicks += 1; }
+                    }
+                }
+            }
+            actions := TabStripActions {
+                tabs: root.tabs; available-width: parent.width;
+                can-scroll-left: flick.content-x < -0.5px;
+                can-scroll-right: flick.content-x > root.scroll-limit + 0.5px;
+                overlay-open: root.overlay-open;
+                new-tab => { root.creations += 1; }
+                scroll(forward) => {
+                    flick.content-x = root.scroll-target(forward, flick.content-x, self.viewport-width);
+                }
+                wheel => { root.wheel-steps += 1; }
+            }
+        }
+    }
     export component TabInputHarness inherits Window {
         width: 240px; height: 100px;
         in property <bool> vertical;
@@ -81,6 +127,144 @@ slint::slint! {
             cancel => { root.cancels += 1; }
         }
     }
+}
+
+fn strip_entries(widths: &[f32]) -> Vec<TabInfo> {
+    let mut offset = 0.0;
+    widths
+        .iter()
+        .enumerate()
+        .map(|(index, &width)| {
+            let entry = TabInfo {
+                index: index as i32,
+                title: format!("Folder{:02}", index + 1).into(),
+                offset,
+                width,
+                ..Default::default()
+            };
+            offset += width + 2.0;
+            entry
+        })
+        .collect()
+}
+
+fn strip_click(ui: &TabStripActionsHarness, x: f32) {
+    let position = LogicalPosition::new(10.0 + x, 23.0);
+    ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position,
+        button: PointerEventButton::Left,
+    });
+    ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position,
+        button: PointerEventButton::Left,
+    });
+}
+
+#[test]
+fn horizontal_tab_actions_follow_the_last_displayed_entry_including_group_headers() {
+    use slint::{ModelRc, VecModel};
+    crate::test_support::run(|| {
+        let ui = TabStripActionsHarness::new().unwrap();
+        ui.show().unwrap();
+        for widths in [&[][..], &[90.0][..], &[90.0, 120.0, 150.0][..]] {
+            let entries = strip_entries(widths);
+            let end = entries.last().map_or(0.0, |tab| tab.offset + tab.width);
+            ui.set_tabs(ModelRc::new(VecModel::from(entries)));
+            assert!(!ui.get_overflowing());
+            assert_eq!(ui.get_actions_x(), end);
+            assert_eq!(ui.get_actions_width(), 32.0);
+            strip_click(&ui, end + 18.0);
+        }
+        let mut entries = strip_entries(&[90.0, 76.0]);
+        entries[1].is_group = true;
+        entries[1].group_id = "group-01".into();
+        entries[1].collapsed = true;
+        entries[1].count = 3;
+        ui.set_tabs(ModelRc::new(VecModel::from(entries)));
+        assert_eq!(ui.get_actions_x(), 168.0);
+        strip_click(&ui, 186.0);
+        assert_eq!(ui.get_creations(), 4);
+        assert_eq!(ui.get_tab_clicks(), 0);
+        ui.hide().unwrap();
+    });
+}
+
+#[test]
+fn horizontal_tab_actions_stay_visible_while_scrolling_and_release_unused_scroll() {
+    use slint::{Model, ModelRc, VecModel};
+    crate::test_support::run(|| {
+        let ui = TabStripActionsHarness::new().unwrap();
+        let model = std::rc::Rc::new(VecModel::from(strip_entries(&[90.0, 120.0, 150.0])));
+        ui.set_tabs(ModelRc::from(model.clone()));
+        let geometry = model.clone();
+        ui.on_scroll_target(move |forward, position, width| {
+            super::projection::scroll_target(
+                &geometry
+                    .iter()
+                    .map(|t| (t.width, t.offset))
+                    .collect::<Vec<_>>(),
+                -1,
+                forward,
+                position,
+                width,
+            )
+        });
+        ui.set_strip_width(300.0);
+        ui.show().unwrap();
+        slint::platform::update_timers_and_animations();
+        assert!(ui.get_overflowing());
+        assert_eq!(ui.get_actions_x(), 206.0);
+        assert_eq!(ui.get_actions_width(), 94.0);
+        assert_eq!(ui.get_tab_viewport_width(), 206.0);
+        strip_click(&ui, 230.0);
+        assert_eq!(ui.get_creations(), 1);
+        // The disabled left chevron and enabled right one must not hit a tab beneath.
+        strip_click(&ui, 260.0);
+        assert_eq!(ui.get_scroll_x(), 0.0);
+        strip_click(&ui, 286.0);
+        assert_eq!(ui.get_scroll_x(), -6.0);
+        strip_click(&ui, 286.0);
+        assert_eq!(ui.get_scroll_x(), -158.0);
+        assert_eq!(
+            ui.get_scroll_x() + ui.get_tabs_extent(),
+            ui.get_tab_viewport_width()
+        );
+        strip_click(&ui, 230.0);
+        assert_eq!(ui.get_creations(), 2);
+        assert_eq!(ui.get_actions_x(), 206.0);
+        assert_eq!(ui.get_tab_clicks(), 0);
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(240.0, 23.0),
+            delta_x: 0.0,
+            delta_y: -60.0,
+        });
+        assert_eq!(ui.get_wheel_steps(), 1);
+        ui.set_overlay_open(true);
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(240.0, 23.0),
+            delta_x: 0.0,
+            delta_y: -60.0,
+        });
+        assert_eq!(ui.get_wheel_steps(), 1);
+        ui.set_strip_width(600.0);
+        slint::platform::update_timers_and_animations();
+        assert!(!ui.get_overflowing());
+        assert_eq!(ui.get_scroll_x(), 0.0);
+        assert_eq!(ui.get_actions_x(), 364.0);
+        ui.set_strip_width(300.0);
+        ui.set_scroll_x(ui.get_scroll_limit());
+        model.set_vec(strip_entries(&[76.0]));
+        slint::platform::update_timers_and_animations();
+        assert!(!ui.get_overflowing());
+        assert_eq!(ui.get_scroll_x(), 0.0);
+        assert_eq!(ui.get_actions_x(), 76.0);
+        // The new-tab target takes priority when a view is narrower than the controls.
+        ui.set_strip_width(52.0);
+        assert!(ui.get_overflowing());
+        strip_click(&ui, 24.0);
+        assert_eq!(ui.get_creations(), 3);
+        ui.hide().unwrap();
+    });
 }
 
 #[test]
@@ -271,6 +455,9 @@ pub(super) fn window_with_grouped_views(mode: u8) -> crate::MainWindow {
             fh: 1.0,
         },
     ])));
+    let presentations = std::rc::Rc::new(presentations);
+    let hit = presentations.clone();
+    ui.on_panel_tab_at(move |panel, position| hit[panel as usize].tab_at(position));
     ui.on_tab_drop_gap(move |panel, position, joins| {
         let book = &books[panel as usize];
         let presentation = &presentations[panel as usize];
@@ -281,6 +468,170 @@ pub(super) fn window_with_grouped_views(mode: u8) -> crate::MainWindow {
         }
     });
     ui
+}
+
+#[test]
+fn a_reorder_gap_in_a_sorted_view_follows_the_setting_and_its_guards() {
+    use slint::{Model, ModelRc, VecModel};
+    crate::test_support::run(|| {
+        let ui = window_with_grouped_views(0);
+        let panels = ui.get_panels();
+        let row = |name: &str, y: f32| crate::FileRow {
+            name: name.into(),
+            visual_y: y,
+            visual_h: 28.0,
+            ..Default::default()
+        };
+        // The left view lists three files; `edit` then changes what a
+        // reorder depends on, one condition at a time.
+        let edit = |change: &dyn Fn(&mut crate::PanelView)| {
+            let mut panel = panels.row_data(0).unwrap();
+            change(&mut panel);
+            panels.set_row_data(0, panel);
+            slint::platform::update_timers_and_animations();
+        };
+        edit(&|panel| {
+            panel.rows = ModelRc::new(VecModel::from(vec![
+                row("File01.txt", 0.0),
+                row("File02.txt", 28.0),
+                row("File03.txt", 56.0),
+            ]));
+            panel.content_width = 400.0;
+            panel.group_by = "none".into();
+        });
+        ui.on_panel_item_at_content_point(|_, _, y, _| {
+            let index = (y / 28.0).floor() as i32;
+            if (0..3).contains(&index) { index } else { -1 }
+        });
+        ui.show().unwrap();
+        // A drag started in the right view, swept down the rows of the left.
+        ui.set_file_drag_source_panel(1);
+        ui.set_file_drag_active(true);
+        let offered = || {
+            let x = ui.get_panels_cont_x() + 100.0;
+            let top = ui.get_panels_cont_y();
+            let mut y = top;
+            while y < top + ui.get_panels_cont_h() {
+                ui.set_file_drag_abs_x(x);
+                ui.set_file_drag_abs_y(y);
+                slint::platform::update_timers_and_animations();
+                if ui.get_file_drag_manual_gap() >= 0 {
+                    return true;
+                }
+                y += 6.0;
+            }
+            false
+        };
+
+        assert!(!offered(), "a sorted folder is not reordered by default");
+        ui.set_reorder_enables_manual(true);
+        assert!(
+            offered(),
+            "the setting offers the reorder in a sorted folder"
+        );
+        // Sections would vanish at the drop, results have no order of theirs.
+        edit(&|panel| panel.group_by = "kind".into());
+        assert!(!offered(), "sections");
+        edit(&|panel| {
+            panel.group_by = "none".into();
+            panel.search_recursive = true;
+        });
+        assert!(!offered(), "search results");
+        edit(&|panel| {
+            panel.search_recursive = false;
+            panel.ext_filter_on = true;
+        });
+        assert!(!offered(), "filter");
+        edit(&|panel| panel.ext_filter_on = false);
+        assert!(offered(), "back to a flat, unfiltered listing");
+        // A folder already in manual order never depended on the setting.
+        ui.set_reorder_enables_manual(false);
+        edit(&|panel| {
+            panel.manual_order = true;
+            panel.group_by = "kind".into();
+        });
+        assert!(offered(), "manual order");
+        ui.set_file_drag_active(false);
+        ui.hide().unwrap();
+    });
+}
+
+#[test]
+fn files_dragged_over_a_tab_target_its_folder_in_every_bar_position() {
+    use slint::Model;
+    crate::test_support::run(|| {
+        for mode in 0..=2u8 {
+            let ui = window_with_grouped_views(mode);
+            ui.show().unwrap();
+            let (x, y) = (ui.get_panels_cont_x(), ui.get_panels_cont_y());
+            // Both tabs of the left view sit in an expanded group, after its
+            // header: entry 0 is the header, entry 1 the first tab.
+            let tabs = ui.get_panels().row_data(0).unwrap().tabs;
+            let header = tabs.row_data(0).unwrap();
+            let member = tabs.row_data(1).unwrap();
+            assert!(header.is_group && !member.is_group);
+            let center = |entry: &crate::TabInfo| entry.offset + entry.width / 2.0;
+            let on_bar = |along: f32| match mode {
+                0 => (x + 13.0 + along, y + 20.0),
+                1 => (x + 60.0, y + 44.0 + along),
+                _ => (x + ui.get_panels_cont_w() / 2.0 - 70.0, y + 44.0 + along),
+            };
+            let hover = |(hx, hy): (f32, f32)| {
+                ui.set_file_drag_abs_x(hx);
+                ui.set_file_drag_abs_y(hy);
+                slint::platform::update_timers_and_animations();
+                (
+                    ui.get_file_drag_target_panel(),
+                    ui.get_file_drag_target_tab(),
+                )
+            };
+            // A drag started in the right view.
+            ui.set_file_drag_source_panel(1);
+            ui.set_file_drag_active(true);
+
+            assert_eq!(hover(on_bar(center(&member))), (0, 0), "mode {mode}: tab");
+            // The group header is not a folder: nothing is targeted there.
+            assert_eq!(
+                hover(on_bar(center(&header))),
+                (-1, -1),
+                "mode {mode}: header"
+            );
+            assert_eq!(
+                hover(on_bar(center(&member))),
+                (0, 0),
+                "mode {mode}: back on the tab"
+            );
+            if mode == 0 {
+                // The toolbar under the strip shares the tab's abscissa only.
+                let (bx, by) = on_bar(center(&member));
+                assert_eq!(hover((bx, by + 45.0)), (-1, -1), "toolbar under the tab");
+                assert_eq!(hover((bx, by)), (0, 0), "back on the tab");
+            }
+            // Straight from the tab to the listing below it: the listing's
+            // claim replaces the tab's, whatever order the two arrive in.
+            let listing = (
+                x + ui.get_panels_cont_w() * 0.25,
+                y + ui.get_panels_cont_h() * 0.5,
+            );
+            assert_eq!(hover(listing), (0, -1), "mode {mode}: listing");
+            assert_eq!(
+                hover(on_bar(center(&member))),
+                (0, 0),
+                "mode {mode}: listing to tab"
+            );
+            // Opening the dragged folder as a tab gives the bar back to gaps.
+            ui.set_folder_open_drag_active(true);
+            slint::platform::update_timers_and_animations();
+            assert_eq!(
+                ui.get_file_drag_target_tab(),
+                -1,
+                "mode {mode}: open as tab"
+            );
+            ui.set_folder_open_drag_active(false);
+            ui.set_file_drag_active(false);
+            ui.hide().unwrap();
+        }
+    });
 }
 
 fn interactive_grouped_view(

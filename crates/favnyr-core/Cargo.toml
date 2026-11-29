@@ -16,6 +16,7 @@ tracing            = { workspace = true }
 tracing-subscriber = { workspace = true }
 thiserror          = { workspace = true }
 image              = { workspace = true }
+jxl-image-rs-integration = { workspace = true }
 dirs               = { workspace = true }
 trash              = { workspace = true }
 sysinfo            = { workspace = true }

@@ -28,7 +28,7 @@ struct RecoveredFavorite {
 
 pub(super) fn can_retry(panel: &Panel, now: Instant) -> bool {
     panel.listing_failed
-        && panel.tabs.group_page().is_none()
+        && panel.tabs.shows_listing()
         && !panel.pending_initial
         && !panel.pending_listing
         && panel.search.is_none()

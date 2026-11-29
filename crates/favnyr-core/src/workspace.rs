@@ -8,7 +8,7 @@
 //!
 //! Stored as TOML in `$XDG_DATA_HOME/favnyr/workspace.toml` (see
 //! `paths::workspace_path`). The window size, meanwhile, stays in
-//! `config.toml` (a cosmetic preference persisted by `persist_window_size`).
+//! `config.toml` (a cosmetic preference persisted by `persist_window_geometry`).
 //!
 //! The **selection** and **history** (back/forward) are NOT persisted:
 //! they are volatile session states, with no restoration value.
@@ -18,7 +18,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
-use crate::fs::{GroupMode, SortColumn, SortOrder};
+use crate::fs::{GroupMode, GroupSettings, SortColumn, SortOrder};
 use crate::layout::LayoutNode;
 use crate::tab_groups::{GroupedTab, TabGroups};
 
@@ -85,6 +85,10 @@ pub struct TabState {
     /// is "folders first".
     #[serde(default = "default_group_mode")]
     pub group_mode: GroupMode,
+    /// Sections of this tab's listing. Absent from older workspaces, which
+    /// were flat, and omitted again when written back at its default.
+    #[serde(default, skip_serializing_if = "GroupSettings::is_default")]
+    pub group: GroupSettings,
     /// Thumbnail/row zoom level for this tab (Ctrl+wheel).
     ///
     /// `None` when the field is absent, which is what every workspace saved
@@ -100,6 +104,12 @@ pub struct TabState {
     /// Independent grid size. The interface supplies and clamps its default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grid_zoom: Option<i32>,
+    /// Name of the file this tab previews, read-only, inside `path`. Absent
+    /// for an ordinary folder tab, which is what every older workspace holds.
+    /// A bare name rather than a full path: the folder is already `path`, and
+    /// a detached window receives that folder as a native argument.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_file: Option<String>,
 }
 
 impl GroupedTab for TabState {
@@ -127,7 +137,7 @@ fn default_sort_order() -> SortOrder {
 pub struct ViewState {
     #[serde(default, skip_serializing_if = "TabGroups::is_empty")]
     pub tab_groups: TabGroups,
-    /// Width ratio relative to the other panels (see `panel_stretches`).
+    /// Width ratio relative to the other panels.
     #[serde(default = "default_stretch")]
     pub stretch: f32,
     #[serde(default)]
@@ -306,9 +316,11 @@ impl WorkspaceState {
                     preview: false,
                     show_hidden: false,
                     group_mode: GroupMode::FoldersFirst,
+                    group: GroupSettings::default(),
                     zoom: None,
                     item_arrangement: ItemArrangement::List,
                     grid_zoom: None,
+                    preview_file: None,
                 }],
                 columns: crate::columns::default_columns(),
                 tab_bar_mode: 0,
@@ -357,6 +369,9 @@ struct NamedWorkspaceFile {
     /// an existing collection reads back unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     slot: Option<u8>,
+    /// Sidebar launch button, meaningful only while a valid slot is assigned.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pinned: bool,
     /// Theme this workspace imposes while it is loaded, absent to follow the
     /// application's own choice. It sits beside the slot rather than inside
     /// the state because it is an attribute of the workspace, not part of the
@@ -391,6 +406,8 @@ pub struct NamedWorkspaceMeta {
     pub saved_at: u64,
     /// Keyboard slot that loads it, when it holds one.
     pub slot: Option<u8>,
+    /// Whether a valid numbered workspace is shown in the launch rail.
+    pub pinned: bool,
     /// Theme it imposes while loaded, when it imposes one.
     pub theme: Option<String>,
 }
@@ -460,6 +477,7 @@ pub fn list_named_workspaces(dir: &Path) -> Vec<NamedWorkspaceMeta> {
                 // rather than as an error: the collection stays loadable, and
                 // the workspace simply answers to no shortcut.
                 slot: file.slot.filter(|s| slot_is_valid(*s)),
+                pinned: file.pinned && file.slot.is_some_and(slot_is_valid),
                 // Same reading for a theme naming neither a built-in family
                 // nor a theme file: the workspace simply imposes none.
                 theme: file.theme.filter(|id| crate::theme::id_is_known(id)),
@@ -497,6 +515,7 @@ pub fn save_named_workspace(dir: &Path, name: &str, state: &WorkspaceState) -> R
         name: name.trim().to_string(),
         saved_at: now_nanos(),
         slot: None,
+        pinned: false,
         // A new workspace imposes no theme. Copying the one on screen would
         // create a choice nobody asked for, and after a few saves the
         // application's own theme would look as though it did nothing.
@@ -521,7 +540,7 @@ pub fn load_named_workspace(dir: &Path, id: &str) -> Result<(String, WorkspaceSt
     Ok((file.name, file.state.sanitized()))
 }
 
-/// Gives `id` the keyboard slot `slot`, or takes its slot away with `None`.
+/// Updates a workspace's slot and sidebar pin together.
 /// Returns the workspace that had to give the slot up, when there was one.
 ///
 /// A slot addresses exactly one workspace, so handing it over takes it from
@@ -535,13 +554,23 @@ pub fn load_named_workspace(dir: &Path, id: &str) -> Result<(String, WorkspaceSt
 ///
 /// Neither save date moves: assigning a shortcut is not a save, and the list is
 /// ordered by recency.
-pub fn set_workspace_slot(dir: &Path, id: &str, slot: Option<u8>) -> Result<Option<String>> {
+pub fn set_workspace_quicklaunch(
+    dir: &Path,
+    id: &str,
+    slot: Option<u8>,
+    pinned: bool,
+) -> Result<Option<String>> {
     if let Some(value) = slot
         && !slot_is_valid(value)
     {
         return Err(crate::error::Error::Workspace(format!(
             "workspace slot out of range: {value}"
         )));
+    }
+    if pinned && slot.is_none() {
+        return Err(crate::error::Error::Workspace(
+            "a pinned workspace requires a slot".into(),
+        ));
     }
     // Read first, so an unknown id fails before any other file is touched.
     let mut file = read_named(dir, id)?;
@@ -553,12 +582,16 @@ pub fn set_workspace_slot(dir: &Path, id: &str, slot: Option<u8>) -> Result<Opti
             }
             let mut other = read_named(dir, &meta.id)?;
             other.slot = None;
+            other.pinned = false;
             write_named(dir, &meta.id, &other)?;
             previous = Some(meta.id);
         }
     }
-    file.slot = slot;
-    write_named(dir, id, &file)?;
+    if file.slot != slot || file.pinned != pinned {
+        file.slot = slot;
+        file.pinned = pinned;
+        write_named(dir, id, &file)?;
+    }
     Ok(previous)
 }
 
@@ -649,9 +682,11 @@ mod tests {
                         preview: false,
                         show_hidden: false,
                         group_mode: GroupMode::FoldersFirst,
+                        group: GroupSettings::default(),
                         zoom: None,
                         item_arrangement: ItemArrangement::List,
                         grid_zoom: None,
+                        preview_file: None,
                     }],
                     columns: crate::columns::default_columns(),
                     tab_bar_mode: 0,
@@ -672,9 +707,11 @@ mod tests {
                             preview: true,
                             show_hidden: false,
                             group_mode: GroupMode::FoldersFirst,
+                            group: GroupSettings::default(),
                             zoom: None,
                             item_arrangement: ItemArrangement::List,
                             grid_zoom: None,
+                            preview_file: None,
                         },
                         TabState {
                             tab_group_id: None,
@@ -685,9 +722,11 @@ mod tests {
                             preview: false,
                             show_hidden: false,
                             group_mode: GroupMode::FoldersFirst,
+                            group: GroupSettings::default(),
                             zoom: None,
                             item_arrangement: ItemArrangement::List,
                             grid_zoom: None,
+                            preview_file: None,
                         },
                     ],
                     columns: crate::columns::default_columns(),
@@ -732,6 +771,42 @@ mod tests {
         );
         assert!(written.contains("sort_column"));
         assert!(written.contains("sort_order"));
+    }
+
+    #[test]
+    fn group_settings_are_optional_and_round_trip_without_changing_legacy_keys() {
+        use crate::fs::GroupBy;
+        let mut ws = sample();
+        let old = toml::to_string_pretty(&ws).unwrap();
+        assert!(!old.contains("folders_apart"));
+        assert!(!old.contains("single_open"));
+        let restored: WorkspaceState = toml::from_str(&old).unwrap();
+        assert_eq!(restored.panels[0].tabs[0].group, GroupSettings::default());
+
+        ws.panels[0].tabs[0].group = GroupSettings {
+            by: Some(GroupBy::Size),
+            folders_apart: false,
+            single_open: true,
+        };
+        let written = toml::to_string_pretty(&ws).unwrap();
+        let loaded: WorkspaceState = toml::from_str(&written).unwrap();
+        assert_eq!(loaded, ws);
+        assert!(written.contains("sort_column"));
+        assert!(written.contains("group_mode"));
+
+        // A partial table keeps the defaults of the fields it leaves out.
+        let partial: TabState =
+            toml::from_str("path = \"folder01\"\n[group]\nby = \"modified\"\n").unwrap();
+        assert_eq!(
+            partial.group,
+            GroupSettings {
+                by: Some(GroupBy::Modified),
+                ..GroupSettings::default()
+            }
+        );
+        let legacy: TabState = toml::from_str("path = \"folder01\"\n").unwrap();
+        assert_eq!(legacy.group, GroupSettings::default());
+        assert!(!toml::to_string(&legacy).unwrap().contains("folders_apart"));
     }
 
     #[test]
@@ -794,6 +869,7 @@ zoom = 5
                     name: "workspace01".into(),
                     saved_at: 1,
                     slot: None,
+                    pinned: false,
                     theme: None,
                     state,
                 };
@@ -919,9 +995,11 @@ item_arrangement = "future"
                 preview: false,
                 show_hidden: false,
                 group_mode: GroupMode::FoldersFirst,
+                group: GroupSettings::default(),
                 zoom: None,
                 item_arrangement: ItemArrangement::List,
                 grid_zoom: None,
+                preview_file: None,
             })
             .collect();
 
@@ -1017,9 +1095,11 @@ item_arrangement = "future"
                     preview: false,
                     show_hidden: false,
                     group_mode: GroupMode::FoldersFirst,
+                    group: GroupSettings::default(),
                     zoom: None,
                     item_arrangement: ItemArrangement::List,
                     grid_zoom: None,
+                    preview_file: None,
                 }],
                 columns: crate::columns::default_columns(),
                 tab_bar_mode: 0,
@@ -1065,9 +1145,11 @@ item_arrangement = "future"
                         preview: false,
                         show_hidden: false,
                         group_mode: GroupMode::FoldersFirst,
+                        group: GroupSettings::default(),
                         zoom: None,
                         item_arrangement: ItemArrangement::List,
                         grid_zoom: None,
+                        preview_file: None,
                     }],
                     columns: crate::columns::default_columns(),
                     tab_bar_mode: 0,
@@ -1112,7 +1194,10 @@ item_arrangement = "future"
         };
         assert_eq!(slot_of(&dir, &first), None);
 
-        assert_eq!(set_workspace_slot(&dir, &first, Some(3)).unwrap(), None);
+        assert_eq!(
+            set_workspace_quicklaunch(&dir, &first, Some(3), false).unwrap(),
+            None
+        );
         assert_eq!(slot_of(&dir, &first), Some(3));
         assert_eq!(
             workspace_with_slot(&dir, 3).as_deref(),
@@ -1128,7 +1213,7 @@ item_arrangement = "future"
 
         // Handing the slot over takes it from its holder, and says so.
         assert_eq!(
-            set_workspace_slot(&dir, &second, Some(3))
+            set_workspace_quicklaunch(&dir, &second, Some(3), false)
                 .unwrap()
                 .as_deref(),
             Some(first.as_str())
@@ -1141,13 +1226,16 @@ item_arrangement = "future"
         );
 
         // Clearing leaves the shortcut answering nobody.
-        assert_eq!(set_workspace_slot(&dir, &second, None).unwrap(), None);
+        assert_eq!(
+            set_workspace_quicklaunch(&dir, &second, None, false).unwrap(),
+            None
+        );
         assert_eq!(slot_of(&dir, &second), None);
         assert_eq!(workspace_with_slot(&dir, 3), None);
 
         // Out of range is refused rather than stored.
-        assert!(set_workspace_slot(&dir, &first, Some(0)).is_err());
-        assert!(set_workspace_slot(&dir, &first, Some(10)).is_err());
+        assert!(set_workspace_quicklaunch(&dir, &first, Some(0), false).is_err());
+        assert!(set_workspace_quicklaunch(&dir, &first, Some(10), false).is_err());
         assert_eq!(slot_of(&dir, &first), None);
 
         // A file written without the field, and one written with a value out
@@ -1167,6 +1255,77 @@ name =",
         assert_eq!(slot_of(&dir, &first), None);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn quicklaunch_preserves_content_and_unpins_displaced_workspaces() {
+        let dir = temp_dir("quicklaunch");
+        let first = save_named_workspace(&dir, "Workspace01", &sample()).unwrap();
+        let second = save_named_workspace(&dir, "Workspace02", &sample()).unwrap();
+        set_workspace_theme(&dir, &first, Some("builtin:base")).unwrap();
+        let original = read_named(&dir, &first).unwrap();
+        set_workspace_quicklaunch(&dir, &first, Some(3), true).unwrap();
+        let pinned = read_named(&dir, &first).unwrap();
+        assert_eq!(pinned.state, original.state);
+        assert_eq!(pinned.saved_at, original.saved_at);
+        assert_eq!(pinned.theme, original.theme);
+        assert!(pinned.pinned);
+        rename_named_workspace(&dir, &first, "Workspace03").unwrap();
+        overwrite_named_workspace(&dir, &first, &sample()).unwrap();
+        assert!(read_named(&dir, &first).unwrap().pinned);
+        set_workspace_quicklaunch(&dir, &first, Some(7), true).unwrap();
+        assert_eq!(workspace_with_slot(&dir, 7), Some(first.clone()));
+        assert_eq!(workspace_with_slot(&dir, 3), None);
+        assert_eq!(
+            set_workspace_quicklaunch(&dir, &second, Some(7), false).unwrap(),
+            Some(first.clone())
+        );
+        let displaced = read_named(&dir, &first).unwrap();
+        assert_eq!(displaced.slot, None);
+        assert!(!displaced.pinned);
+        assert!(!read_named(&dir, &second).unwrap().pinned);
+        set_workspace_quicklaunch(&dir, &second, Some(7), true).unwrap();
+        set_workspace_quicklaunch(&dir, &second, Some(7), false).unwrap();
+        assert_eq!(workspace_with_slot(&dir, 7), Some(second.clone()));
+        set_workspace_quicklaunch(&dir, &second, None, false).unwrap();
+        assert!(!read_named(&dir, &second).unwrap().pinned);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn quicklaunch_reads_legacy_and_inconsistent_pins_without_rewriting() {
+        let dir = temp_dir("quicklaunch-legacy");
+        let id = save_named_workspace(&dir, "Workspace01", &sample()).unwrap();
+        let path = dir.join(format!("{id}.toml"));
+        let legacy = std::fs::read_to_string(&path).unwrap();
+        assert!(!legacy.contains("pinned"));
+        assert!(!list_named_workspaces(&dir)[0].pinned);
+        for slot in [None, Some(0), Some(42)] {
+            let mut file = read_named(&dir, &id).unwrap();
+            file.slot = slot;
+            file.pinned = true;
+            write_named(&dir, &id, &file).unwrap();
+            let before = std::fs::read_to_string(&path).unwrap();
+            let meta = list_named_workspaces(&dir).remove(0);
+            assert_eq!(meta.slot, None);
+            assert!(!meta.pinned);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        }
+        assert!(set_workspace_quicklaunch(&dir, &id, None, true).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn quicklaunch_rejects_a_missing_target_before_touching_the_holder() {
+        let dir = temp_dir("quicklaunch-invalid");
+        let id = save_named_workspace(&dir, "Workspace01", &sample()).unwrap();
+        set_workspace_quicklaunch(&dir, &id, Some(2), true).unwrap();
+        assert!(set_workspace_quicklaunch(&dir, "workspace-missing", Some(2), true).is_err());
+        assert!(set_workspace_quicklaunch(&dir, "../folder01", Some(2), true).is_err());
+        let file = read_named(&dir, &id).unwrap();
+        assert_eq!(file.slot, Some(2));
+        assert!(file.pinned);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A theme sits beside the slot and behaves like it: independent of the
@@ -1290,9 +1449,11 @@ name =",
                     preview: false,
                     show_hidden: false,
                     group_mode: GroupMode::FoldersFirst,
+                    group: GroupSettings::default(),
                     zoom: None,
                     item_arrangement: ItemArrangement::List,
                     grid_zoom: None,
+                    preview_file: None,
                 }],
                 columns: crate::columns::default_columns(),
                 tab_bar_mode: 0,

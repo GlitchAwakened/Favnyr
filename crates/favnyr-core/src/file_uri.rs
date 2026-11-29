@@ -1,7 +1,25 @@
-//! Local file URI decoding shared by startup and desktop clipboard handling.
+//! Local file URI conversion shared by startup, desktop integrations and the
+//! readers of desktop bookmark files.
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
+
+/// Encode native absolute path bytes without changing non-UTF-8 filenames.
+pub fn encode_file_uri(path: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut uri = String::with_capacity(path.len() + 7);
+    uri.push_str("file://");
+    for &byte in path {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'_' | b'~') {
+            uri.push(byte as char);
+        } else {
+            uri.push('%');
+            uri.push(HEX[(byte >> 4) as usize] as char);
+            uri.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    uri
+}
 
 pub fn has_file_scheme(value: &OsStr) -> bool {
     value

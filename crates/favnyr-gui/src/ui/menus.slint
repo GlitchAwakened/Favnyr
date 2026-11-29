@@ -4,23 +4,25 @@ import { CascadeAnchor, ShellCtxEntry } from "types.slint";
 import { CtxNav } from "globals.slint";
 import { Theme, Tokens } from "theme.slint";
 
-/// Closes a flyout after a short delay when neither the parent entry nor the
-/// flyout itself is hovered (tolerates passing the cursor through the gap
-/// between them). Shared by context-menu flyouts. A flyout driven from the
-/// keyboard stays open even when the pointer is nowhere near it.
-export component FlyoutCloseTimer inherits Rectangle {
+/// Closes a flyout when neither its parent entry nor the flyout is hovered.
+/// A flyout driven from the keyboard stays open regardless of the pointer.
+export component FlyoutAutoClose inherits Rectangle {
     in-out property <bool> open;
     in property <bool> parent-hover;
     in property <bool> flyout-hover;
+    in property <bool> immediate: false;
+    property <bool> outside: !root.parent-hover && !root.flyout-hover && !CtxNav.keyboard-holds;
+    property <bool> close-now: root.immediate && root.open && root.outside;
     width: 0px;
     height: 0px;
+    changed close-now => {
+        if (self.close-now) { self.open = false; }
+    }
     Timer {
         interval: 260ms;
-        running: root.open;
+        running: root.open && !root.immediate;
         triggered => {
-            if (!root.parent-hover && !root.flyout-hover && !CtxNav.keyboard-holds) {
-                root.open = false;
-            }
+            if (root.outside) { root.open = false; }
         }
     }
 }
@@ -205,7 +207,6 @@ export component SubmenuRow inherits Rectangle {
 
     height: 26px;
     border-radius: 4px;
-    // Delayed closing must not keep this row lit over a neighbouring entry.
     background: (ta.has-hover || root.nav-on
             || (root.open && (root.flyout-hover || CtxNav.holds-parent(root.nav-level, root.y))))
         ? Theme.alternate-background
@@ -361,10 +362,10 @@ export component IconMenuRow inherits Rectangle {
 // Row of a WINDOWS CONTEXT MENU entry (shell extensions):
 // program icon + label + "›" if cascading. A cascade opens as a FLYOUT
 // on hover (same mechanism as "Open with"): `sub-hover` reports the
-// absolute coordinates, `hover-changed` feeds the deferred close.
+// absolute coordinates and `hover-changed` reports whether the row is hovered.
 export component ShellMenuRow inherits Rectangle {
     callback run(int);
-    callback sub-hover(CascadeAnchor);    // the row it hangs from (cascade only)
+    callback sub-hover(CascadeAnchor, bool);    // parent row geometry and hover
     callback hover-changed(bool);
     in property <ShellCtxEntry> entry;
     in property <bool> sub-open: false;   // THIS row's flyout is open
@@ -385,7 +386,7 @@ export component ShellMenuRow inherits Rectangle {
     function open-cascade(select-first: bool) {
         CtxNav.enter-submenu(!root.sub-open, select-first);
         root.sub-hover({ left: sm-ta.absolute-position.x, width: sm-ta.width,
-                         top: sm-ta.absolute-position.y });
+                         top: sm-ta.absolute-position.y }, sm-ta.has-hover);
     }
     property <int> expand-watch: CtxNav.expand;
     changed expand-watch => {

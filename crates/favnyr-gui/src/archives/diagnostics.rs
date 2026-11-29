@@ -1,9 +1,14 @@
 //! Bounded parsing of console progress and the first item-level diagnostic.
 
 use std::{
+    collections::VecDeque,
     io::ErrorKind,
     path::{Path, PathBuf},
 };
+
+/// Output lines kept to say in the log why 7-Zip failed. Its reason comes
+/// last, after the summary of what it was doing.
+const KEPT_LINES: usize = 12;
 
 #[derive(Debug, Default)]
 pub struct Failure {
@@ -20,6 +25,8 @@ pub(super) struct Diagnostics {
     first: Option<Failure>,
     pending: Option<Option<ErrorKind>>,
     truncated: bool,
+    /// The last lines of output, progress excluded.
+    tail: VecDeque<String>,
 }
 
 fn reason(text: &str) -> Option<ErrorKind> {
@@ -46,6 +53,7 @@ impl Diagnostics {
             if matches!(byte, b'\r' | b'\n' | 8) {
                 self.inspect();
                 self.record();
+                self.keep();
                 self.line.clear();
                 self.truncated = false;
             } else if self.line.len() < 8192 {
@@ -128,6 +136,30 @@ impl Diagnostics {
         }
     }
 
+    fn keep(&mut self) {
+        let line = String::from_utf8_lossy(&self.line);
+        let line = line.trim();
+        if line.is_empty() || is_progress(line) {
+            return;
+        }
+        if self.tail.len() == KEPT_LINES {
+            self.tail.pop_front();
+        }
+        self.tail.push_back(line.to_owned());
+    }
+
+    /// The last lines this stream printed, an unfinished one included, for
+    /// the log: 7-Zip's exit code alone does not say what went wrong.
+    pub fn output(&self) -> String {
+        let mut lines: Vec<&str> = self.tail.iter().map(String::as_str).collect();
+        let pending = String::from_utf8_lossy(&self.line);
+        let pending = pending.trim();
+        if !pending.is_empty() && !is_progress(pending) {
+            lines.push(pending);
+        }
+        lines.join("\n")
+    }
+
     pub fn finish(mut self, cwd: &Path) -> Option<Failure> {
         self.record();
         let mut failure = self.first?;
@@ -160,10 +192,16 @@ fn valid_path_line(line: &str) -> bool {
         ]
         .iter()
         .any(|s| line.starts_with(s))
-        && !line.split_once('%').is_some_and(|(prefix, suffix)| {
-            prefix.trim().parse::<u8>().is_ok()
-                && (suffix.is_empty() || suffix.starts_with(char::is_whitespace))
-        })
+        && !is_progress(line)
+}
+
+/// A progress line, such as `42%` or `42% 3 - folder01/my_file.txt`, as
+/// opposed to a file whose name merely contains a percent sign.
+fn is_progress(line: &str) -> bool {
+    line.split_once('%').is_some_and(|(prefix, suffix)| {
+        prefix.trim().parse::<u8>().is_ok()
+            && (suffix.is_empty() || suffix.starts_with(char::is_whitespace))
+    })
 }
 
 #[cfg(test)]
@@ -204,6 +242,24 @@ mod tests {
         parser.feed(b"WARNING: Access is denied\n");
         parser.feed(&vec![b'a'; 9000]);
         assert!(parser.finish(Path::new("root")).unwrap().path.is_none());
+    }
+
+    #[test]
+    fn the_log_keeps_the_last_lines_without_progress() {
+        let mut parser = Diagnostics::default();
+        parser.feed(b"Extracting archive: my_archive.zip\n  0%\x08\x08\x08\x08 42% 3 - folder01\n");
+        parser.feed(b"ERROR: Data Error : folder01/my_file.pdf\n50%.txt\nSub items Errors: 1");
+        assert_eq!(
+            parser.output(),
+            "Extracting archive: my_archive.zip\nERROR: Data Error : folder01/my_file.pdf\n\
+             50%.txt\nSub items Errors: 1"
+        );
+        let mut long = Diagnostics::default();
+        for index in 0..20 {
+            long.feed(format!("line {index}\n").as_bytes());
+        }
+        assert!(long.output().starts_with("line 8\n"));
+        assert!(long.output().ends_with("line 19"));
     }
 
     #[test]

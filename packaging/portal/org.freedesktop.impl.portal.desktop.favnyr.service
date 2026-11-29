@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=org.freedesktop.impl.portal.desktop.favnyr
+Exec=/usr/bin/favnyr --portal-filechooser

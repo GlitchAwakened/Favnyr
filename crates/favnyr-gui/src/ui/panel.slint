@@ -1,12 +1,19 @@
+import { PanScroll } from "pan_scroll.slint";
+import { FileColumns } from "file_columns.slint";
 // A complete view panel and the splitter that separates two panels.
 
-import { FileDropArea, ItemGrid, ItemNameTip, ItemRect, PanelView, TabBarState, TabDropGap } from "types.slint";
+import { FileDropArea, ItemGrid, ItemNameTip, ItemRect, PanelView, PreviewMatch, PreviewView, TabBarState, TabDropGap } from "types.slint";
+import { PreviewPane } from "preview.slint";
 import { Strings } from "strings.slint";
-import { Dismiss, Note, TextMetrics, Tip, WindowFocus } from "globals.slint";
+import { Dismiss, Note, Tip, WindowFocus } from "globals.slint";
 import { Theme, Tokens } from "theme.slint";
-import { DragEdgeScroller, EditTextInput, NavIconButton } from "controls.slint";
-import { ColumnHeader, FileItemView, FilterBar, ViewStatusMessage } from "file_list.slint";
-import { TabBarEntry, TabScrollButton, VTabBar } from "tabs.slint";
+import { DragEdgeScroller, NavIconButton } from "controls.slint";
+import { ColumnHeader, FileItemView, FilterBar, SectionHeaderView, ViewStatusMessage } from "file_list.slint";
+import { TabBarEntry, TabStripActions, VTabBar } from "tabs.slint";
+import { ScrollHandle } from "widgets/scroll.slint";
+import { FileViewport } from "file_viewport.slint";
+import { PathBar } from "path_bar.slint";
+import { ViewNavigation } from "view_controls.slint";
 
 // Vertical splitter component between two side-by-side panels. Horizontal drag
 // → emits the cumulative delta since the start of the drag. The bridge converts it
@@ -98,7 +105,24 @@ export component PanelComponent inherits Rectangle {
     in property <TabBarState> tab-state;
     property <bool> group-page: root.tab-state.group-page;
     property <int> focus-tab-index: root.group-page ? root.tab-state.group-index : root.tab-state.active;
-    changed group-page => {
+    // The active tab previews a file. Like a group page it hides the listing,
+    // so every gesture meant for rows stays off: `no-listing` covers both.
+    property <bool> preview-page: root.tab-state.preview;
+    property <bool> no-listing: root.group-page || root.preview-page;
+    // Content of the preview, from its own parallel model (see `PreviewView`).
+    in property <PreviewView> preview;
+    callback preview-open();
+    callback preview-show-in-folder();
+    callback preview-turn(int);
+    callback preview-step(int);
+    callback preview-detach();
+    // Requests for the text of the preview: search it, take the keyboard.
+    in property <int> preview-find-request;
+    in property <int> preview-text-focus-request;
+    in property <bool> list-keyboard;
+    callback preview-leave();
+    callback preview-find(string, int, bool) -> PreviewMatch;
+    changed no-listing => {
         root.cancel-address-edit();
         root.rb-active = false;
         root.mid-scroll-active = false;
@@ -126,6 +150,11 @@ export component PanelComponent inherits Rectangle {
     in property <int> view-item-spacing: 0;
     in property <bool> grid-name-tooltip-enabled: true;
     in property <bool> search-path-tooltip-enabled: true;
+    // Keyboard action ids run by a double-click on an empty part of the list
+    // and in its left gutter, empty when that gesture is turned off. Plain
+    // strings read once per gesture, never per row.
+    in property <string> empty-double-click-action: "nav-parent";
+    in property <string> gutter-double-click-action: "select-all";
     // Column widths SPECIFIC to this panel: initialized from the model
     // (`view`), mutated locally by the header grips. On resize end,
     // `column-resized(id, width)` reports it to the bridge (which stores it per panel
@@ -141,9 +170,8 @@ export component PanelComponent inherits Rectangle {
     in-out property <length> col-depth-width: root.view.col-depth-w;
     in-out property <length> col-age-width: root.view.col-age-w;
     callback column-resized(string /*id*/, length /*width*/);
-    // check/uncheck a column (id, visible) + right-click header.
-    callback column-toggle(string, bool);
-    callback open-columns-menu(length, length);   // absolute position
+    // Right-click on the header strip: the columns menu (absolute position).
+    callback open-columns-menu(length, length);
     // Reordering: column identifier and signed delta in pixels.
     callback column-moved(string, int);
     // type-ahead filter — current text (shown if view is active) + reset.
@@ -172,6 +200,13 @@ export component PanelComponent inherits Rectangle {
     // bridge adjusts the small rendered window and thumbnail priority.
     callback rows-viewport-changed(length /*top*/, length /*height*/, ItemGrid) -> length;
     callback item-at-content-point(length, length, ItemGrid) -> int;
+    // Section header under a content ordinate, resolved by the bridge on the
+    // same model as the rows; -1 when none.
+    callback section-at-content-point(length) -> int;
+    callback section-toggle(int);
+    // Height of the band a section header occupies above its first row.
+    // MUST == SECTION_HEADER_HEIGHT (bridge).
+    property <length> section-header-height: 26px;
     pure callback grid-layout(length, int, length, length, length) -> ItemGrid;
     pure callback grid-item-rect(ItemGrid, int) -> ItemRect;
     pure callback grid-insertion-gap(ItemGrid, int, length, length, bool) -> int;
@@ -180,9 +215,24 @@ export component PanelComponent inherits Rectangle {
             (root.view-text-font-size-override ? root.view-text-font-size : 13) * 1px,
             root.view-item-spacing * 1px, Tokens.gutter)
         : { columns: 0, cell-width: 0px, cell-height: 0px, gap: 0px, left: 0px, top: 0px };
+    // Cell of a row in the grid: the lattice position counted from the first
+    // row of its section, moved down to where that section's cells start. A
+    // flat grid has no section and uses the lattice as it is. The bridge
+    // publishes `first` and `grid-top` per section, so a resize rewrites those
+    // few headers and never a row.
+    function grid-cell-rect(index: int, section: int) -> ItemRect {
+        if (section < 0 || section >= root.view.sections.length) {
+            return root.grid-item-rect(root.item-grid, index);
+        }
+        let cell: ItemRect = root.grid-item-rect(root.item-grid,
+            index - root.view.sections[section].first);
+        return { left: cell.left,
+            top: cell.top - root.item-grid.top + root.view.sections[section].grid-top,
+            width: cell.width, height: cell.height };
+    }
     function item-rect(index: int) -> ItemRect {
         if (root.view.grid-mode) {
-            return root.grid-item-rect(root.item-grid, index);
+            return root.grid-cell-rect(index, root.view.rows[index].section);
         }
         return { left: 0px, top: root.view.rows[index].visual-y,
             width: rows-scroll.width, height: root.view.rows[index].visual-h };
@@ -193,89 +243,15 @@ export component PanelComponent inherits Rectangle {
     // current tab bar scroll (content-x, plain) —
     // reported to the bridge via `panel-tabs-scrolled(idx, vx)`.
     callback tabs-scrolled(length);
-    property <bool> col-drag-active: false;
-    property <length> col-drag-center: 0px;   // center of the dragged column (plain)
-    property <length> col-drag-delta: 0px;
-    property <int> col-drop-idx: -1;
-    property <string> col-drag-id: "";
-
-    // Width of a column by its id. All resizable.
-    function width-of(id: string) -> length {
-        id == "path" ? root.col-path-width
-            : id == "size" ? root.col-size-width
-            : id == "modified" ? root.col-modified-width
-            : id == "created" ? root.col-created-width
-            : id == "ext" ? root.col-ext-width
-            : id == "resolution" ? root.col-resolution-width
-            : id == "depth" ? root.col-depth-width
-            : id == "age" ? root.col-age-width
-            : root.col-name-width;
-    }
-    // Applies a width to the right property (live resize, `for`-compatible).
-    function set-col-width(id: string, w: length) {
-        if (id == "path") { root.col-path-width = w; }
-        else if (id == "size") { root.col-size-width = w; }
-        else if (id == "modified") { root.col-modified-width = w; }
-        else if (id == "created") { root.col-created-width = w; }
-        else if (id == "ext") { root.col-ext-width = w; }
-        else if (id == "resolution") { root.col-resolution-width = w; }
-        else if (id == "depth") { root.col-depth-width = w; }
-        else if (id == "age") { root.col-age-width = w; }
-        else { root.col-name-width = w; }
-    }
-
-    // Path bar edit mode: false = clickable breadcrumbs,
-    // true = TextInput. Local to the panel, toggled by clicking empty area / Enter / Escape.
+    function width-of(id: string) -> length { file-columns.width-of(id) }
     in-out property <bool> path-edit-mode: false;
-    // The field is created conditionally. Its focus and selection are applied
-    // on the next event-loop turn, after the edit widget exists.
-    property <bool> address-select-pending: false;
-    /// Same deferral, for the variant that leaves the path alone.
-    property <bool> address-caret-end-pending: false;
-    /// Shared by both entry points: creates the field and fills it. What
-    /// happens to the caret afterwards is the caller's choice.
-    function open-address-editor() {
-        if (root.group-page) { root.click-off-tabs(); return; }
-        let path: string = root.view.current-path;
-        root.click-off-tabs();
-        root.url-edit-text = path;
-        root.path-edit-mode = true;
-    }
-    /// Opens the path with the whole of it selected, so the next keystroke
-    /// replaces it. Ctrl+L, the empty part of the bar and the menu all mean
-    /// "I am going somewhere else".
-    function edit-address() {
-        root.open-address-editor();
-        root.address-select-pending = true;
-    }
-    /// Opens the path with the caret at its end and nothing selected, so the
-    /// next keystroke appends. A left click on a separator means "I want to
-    /// carry on from here", which is a different intent and deserves a
-    /// different result.
-    function edit-address-at-end() {
-        root.open-address-editor();
-        root.address-caret-end-pending = true;
-    }
-    function edit-address-menu(mx: length, my: length) {
-        root.edit-address();
-        root.open-url-menu(mx, my);
-    }
-    // Toolbar controls do not necessarily take keyboard focus. Cancel the
-    // draft explicitly before their action and discard deferred editor focus.
-    function cancel-address-edit() {
-        root.address-select-pending = false;
-        root.address-caret-end-pending = false;
-        if (root.path-edit-mode) {
-            root.path-edit-mode = false;
-            root.close-ctx-menu();
-            root.request-focus();
-        }
-    }
-    // Ctrl+L is broadcast to all panels; only the active one handles it.
+    function cancel-address-edit() { address.cancel-address-edit(); }
+    // Ctrl+L is broadcast to all panels; only the active one handles it,
+    // caret at the end and the folders inside offered.
     in property <int> address-focus-gen;
     changed address-focus-gen => {
         if (root.active) {
-            root.edit-address();
+            address.browse-address();
         }
     }
 
@@ -367,7 +343,7 @@ export component PanelComponent inherits Rectangle {
     out property <FileDropArea> file-drop-area: {
         left: flickable.absolute-position.x,
         top: list-area.absolute-position.y,
-        width: max(0px, flickable.width - (root.rb-min-vy < 0px ? 9px : 0px)),
+        width: max(0px, flickable.width - (root.rb-min-vy < 0px ? root.scrollbar-strip : 0px)),
         height: list-area.height,
         content-left: list-area.absolute-position.x,
         content-start: Tokens.gutter,
@@ -444,8 +420,17 @@ export component PanelComponent inherits Rectangle {
         root.drag-hover-row >= 0 && root.drag-hover-row < root.view.rows.length
         && (root.view.rows[root.drag-hover-row].is-dir
             || root.view.rows[root.drag-hover-row].drop-runnable);
+    // A reorder may act on a folder in manual order, and on any other when
+    // the setting lets the drop switch it on. That second case needs a flat
+    // listing from a single folder: sections would vanish at the drop, which
+    // would no longer land where it was shown, and search results have no
+    // order of their own. MUST == `reorder_target` (bridge).
+    in property <bool> reorder-enables-manual: false;
+    property <bool> reorder-allowed: root.view.manual-order
+        || (root.reorder-enables-manual && root.view.group-by == "none"
+            && !root.view.search-recursive);
     property <int> manual-drop-gap-candidate:
-        !root.view.manual-order || root.filter-on
+        !root.reorder-allowed || root.filter-on
             || !root.file-drag-internal || !root.file-drag-over
             || root.drag-y-in-body < 0px
             || root.fd-x-in-list < Tokens.gutter
@@ -546,6 +531,38 @@ export component PanelComponent inherits Rectangle {
                 : px >= root.width - 7px - root.vbar-w - 4px);
     }
     property <bool> drag-in-bar: root.in-tab-bar(root.dl-x, root.dl-y);
+
+    // FILES dragged over one of this view's tabs land in that tab's folder.
+    // The cursor must be on the visible strip itself: not on the toolbar
+    // below it, not on the "+" and scroll buttons, not on a part scrolled out
+    // of sight. Same insets and projection as the tab drag above, and the tab
+    // under the cursor is answered by the bridge from the geometry it draws.
+    // Off while the drag opens a folder as a tab, where the bar takes gaps.
+    pure callback tab-at(length) -> int;
+    property <length> fd-px: root.file-drag-abs-x - root.absolute-position.x;
+    property <length> fd-py: root.file-drag-abs-y - root.absolute-position.y;
+    // Top strip: same 13px inset as `tabs-row-x`, on both axes, 26px tall.
+    property <bool> file-drag-in-strip: root.tab-mode == 0
+        ? (root.fd-py >= 13px && root.fd-py < 13px + 26px
+            && root.fd-px >= 13px && root.fd-px < 13px + tab-actions.x)
+        : root.tab-mode == 1 || root.tab-mode == 2
+            ? (root.file-drag-abs-y >= root.vtabs-col-y
+                && root.file-drag-abs-y < root.vtabs-col-y
+                    + (root.tab-mode == 1 ? vbar-left.viewport-height : vbar-right.viewport-height)
+                && (root.tab-mode == 1
+                    ? root.fd-px >= 7px && root.fd-px < 7px + root.vbar-w
+                    : root.fd-px >= root.width - 7px - root.vbar-w && root.fd-px < root.width - 7px))
+            : false;
+    out property <int> file-drag-tab: root.file-drag-active && !root.folder-open-drag-active
+        && root.file-drag-in-strip
+        ? root.tab-at(root.tab-mode == 0
+            ? root.file-drag-abs-x - root.tabs-row-x - tabs-flick.content-x
+            : root.file-drag-abs-y - root.vtabs-col-y
+                - (root.tab-mode == 1 ? vbar-left.vp-y : vbar-right.vp-y))
+        : -1;
+    // Tab the window accepted as the drop target, highlighted until released.
+    in property <int> file-drop-tab: -1;
+
     // Body X bounds, excluding the vertical bar. They normalize the split
     // zones and limit row hover during a file drag.
     property <length> body-left: root.tab-mode == 1 ? 7px + root.vbar-w + 6px : 0px;
@@ -553,20 +570,20 @@ export component PanelComponent inherits Rectangle {
         ? root.width - 7px - root.vbar-w - 6px
         : root.width;
     // Tab bar overflow -----
-    // Direct Flickable reads (`content-width`, `content-x`, `width`),
-    // no dependency on the layout cache. `content-x ≤ 0`, with 0 at the start and
-    // `width - content-width` at the right end. The epsilon stabilizes the edges.
-    property <bool> tabs-overflow: tabs-flick.content-width > tabs-flick.width + 0.5px;
+    // Overflow uses the projected tab extents, not a layout or scroll offset.
+    property <bool> tabs-overflow: tab-actions.overflowing;
     property <bool> can-scroll-left: tabs-flick.content-x < -0.5px;
     property <bool> can-scroll-right:
         tabs-flick.content-x > tabs-flick.width - tabs-flick.content-width + 0.5px;
-    // Width of the right overlay cluster (chevrons): reserved on the right (spacer at
-    // the end of `tabs-row` + effective right bound below) so the last
-    // tab clears the cluster. MUST == the backdrop's width.
-    property <length> tab-cluster-w: 62px;
-    // EFFECTIVE right edge for revealing: the useful visible area stops where
-    // the cluster begins (otherwise a tab would align UNDER the cluster).
-    property <length> tabs-view-w: tabs-flick.width - root.tab-cluster-w;
+    // The new-tab button stays before the chevrons. Reserve their complete
+    // footprint for both scroll targets and drag auto-scroll.
+    property <length> tabs-view-w: tab-actions.viewport-width;
+    property <length> tabs-min-x: min(0px, tabs-flick.width - tabs-flick.content-width);
+    changed tabs-min-x => {
+        if root.tab-mode == 0 {
+            tabs-flick.content-x = tabs-flick.content-x.clamp(root.tabs-min-x, 0px);
+        }
+    }
     // Scroll target computed by the BRIDGE (exact `TabInfo` widths):
     // reveals "tab by tab" rather than an arbitrary jump. `idx<0` = no chevron
     // in the `forward` direction; `idx>=0` = reveal tab `idx`.
@@ -766,10 +783,8 @@ export component PanelComponent inherits Rectangle {
     callback go-back();
     callback go-forward();
     callback go-parent();
-    callback go-home();
     callback refresh();
     callback sort-clicked(string);
-    callback secondary-sort-action(string);
     callback row-activated(int);
     callback row-clicked(int) -> bool;
     callback row-ctrl-clicked(int);
@@ -778,7 +793,6 @@ export component PanelComponent inherits Rectangle {
     // global rename route (same popup as F2 / context menu).
     callback rename-selected();
     callback right-clicked(int, length, length);
-    callback select-all();
     callback deselect-all();
     // Drops a multi-tab selection. A click that lands on nothing picks no tab,
     // so it releases the selection exactly as clicking a single tab does.
@@ -805,6 +819,9 @@ export component PanelComponent inherits Rectangle {
     callback empty-right-clicked(/* abs_x */ length, /* abs_y */ length);
     /// Emitted when the user clicks the header's "x" to close this panel.
     callback close-panel();
+    /// Runs a keyboard action by id, after a double-click on an empty part
+    /// of this view made it the active one.
+    callback double-click-action(string);
     /// Emitted on click of the split token — requests opening the
     /// "Split" menu at position (abs_x, abs_y) below the token.
     callback open-split-menu(length, length);
@@ -839,6 +856,25 @@ export component PanelComponent inherits Rectangle {
     /// copies, because only IT knows what is selected — see `url-input`.
     in property <int> url-copy-serial;
     in property <int> url-paste-serial;
+    // Completion of a path being typed: all of it belongs to the window,
+    // which reads the folder and draws the list of offers. The view only
+    // passes it through to the bar that is being typed into.
+    in property <[string]> url-suggestions;
+    in property <string> url-suggestion-ghost;
+    in property <bool> url-can-complete;
+    in-out property <int> url-suggestion-index;
+    in property <int> url-caret-serial;
+    in property <int> url-chosen-serial;
+    /// An address this view was asked to show and cannot, because nothing in
+    /// a filesystem answers for it. Empty the rest of the time.
+    in property <string> foreign-uri;
+    callback foreign-uri-open();
+    callback url-text-typed(string);
+    callback url-list-geometry(length, length, length);
+    callback url-complete-requested();
+    callback url-suggestions-dismissed();
+    callback url-browse-requested();
+    callback url-suggestion-pointed(string);
 
     // Rubber-band (selection rectangle).
     // To stay correct while the list is scrolled, the anchor and the current
@@ -856,6 +892,10 @@ export component PanelComponent inherits Rectangle {
     property <length> rb-min-vy: rows-scroll.content-height > rows-scroll.height
         ? -(rows-scroll.content-height - rows-scroll.height)
         : 0px;
+    // Thickness of the strip each scrollbar of the view takes along its edge,
+    // the strip that catches the pointer. Rows, drops and the rubber band
+    // leave it to the scrollbar.
+    property <length> scrollbar-strip: 14px;
     // Where the column titles sit inside the header band: pushed down in
     // manual order, which shows a pill naming that mode above them.
     property <length> header-titles-y: root.view.manual-order ? 22px : 0px;
@@ -880,6 +920,9 @@ export component PanelComponent inherits Rectangle {
 
     // Hovered row index (-1 = none) — driven by `sel-touch`.
     property <int> hovered-idx: -1;
+    // Section header under the pointer, resolved with the row hover: headers
+    // never observe mouse coordinates either.
+    property <int> hovered-section: -1;
     // One hover calculation per view. File rows never observe mouse coordinates.
     function item-name-tooltip() -> ItemNameTip {
         if (!sel-touch.has-hover || sel-touch.pressed
@@ -1003,7 +1046,7 @@ export component PanelComponent inherits Rectangle {
     callback keyboard-context-row() -> int;
     property <int> menu-key-watch: root.menu-key-serial;
     changed menu-key-watch => {
-        if (root.active && !root.group-page) {
+        if (root.active && !root.no-listing) {
             // Top-left of the entries area: where a menu opens when nothing is
             // targeted, and the fallback when the target cannot be pointed at.
             let fx: length = rows-scroll.absolute-position.x + Tokens.gutter;
@@ -1078,19 +1121,31 @@ export component PanelComponent inherits Rectangle {
     // ACTUAL content height. Unlike Slint's standard ListView,
     // no average-height computation is involved: scrollbar and hit-tests
     // share exactly the same cumulative reference.
-    property <length> rows-content-height:
+    // A trailing collapsed section ends the content with its header alone,
+    // so the last header band counts as well as the last row.
+    property <length> rows-content-height: max(
         root.view.grid-mode && root.view.rows.length > 0
             ? root.item-rect(root.view.rows.length - 1).top + root.item-grid.cell-height
         : root.view.rows.length > 0
             ? root.view.rows[root.view.rows.length - 1].visual-y
                 + root.view.rows[root.view.rows.length - 1].visual-h
-            : 0px;
+            : 0px,
+        root.view.sections.length > 0
+            ? root.view.sections[root.view.sections.length - 1].top + root.section-header-height
+            : 0px);
+
+    // Header under the pointer, in the band rows leave above each section.
+    function section-index-at(x: length, y: length) -> int {
+        (root.no-listing || root.view.unavailable || root.view.sections.length == 0
+            || x < Tokens.gutter || y < 0px) ? -1
+            : root.section-at-content-point(y - rows-scroll.content-y);
+    }
 
     function report-rows-viewport() {
         if (!root.zoom-adjusting) {
             root.zoom-adjusting = true;
             let top = root.rows-viewport-changed(max(0px, -rows-scroll.content-y),
-                root.group-page ? 0px : rows-scroll.height, root.item-grid);
+                root.no-listing ? 0px : rows-scroll.height, root.item-grid);
             rows-scroll.content-y = clamp(-top, root.rb-min-vy, 0px);
             root.zoom-adjusting = false;
         }
@@ -1104,8 +1159,7 @@ export component PanelComponent inherits Rectangle {
                 min(0px, flickable.width - flickable.content-width), 0px);
         }
         if (!horizontal) {
-            rows-scroll.content-y = clamp(
-                rows-scroll.content-y + dy, root.rb-min-vy, 0px);
+            rows-scroll.scroll-by(dy);
         }
     }
     // Width changes only need reconciliation when the fitted grid changes.
@@ -1120,6 +1174,8 @@ export component PanelComponent inherits Rectangle {
         if (sel-touch.has-hover && !sel-touch.pressed && !root.mid-scroll-active) {
             let hover: int = root.item-index-at(sel-touch.mouse-x, sel-touch.mouse-y);
             root.hovered-idx = hover;
+            root.hovered-section = hover < 0
+                ? root.section-index-at(sel-touch.mouse-x, sel-touch.mouse-y) : -1;
             if (sel-touch.rename-pending && hover != sel-touch.rename-candidate-idx) {
                 sel-touch.cancel-rename-candidate();
             }
@@ -1164,7 +1220,7 @@ export component PanelComponent inherits Rectangle {
     // Row index under `(x, y)`, respecting the left (gutter) AND right
     // (beyond the columns) dead zones. `-1` = dead zone / outside the list.
     function item-index-at(x: length, y: length) -> int {
-        (root.group-page || root.view.unavailable || x < Tokens.gutter || x > root.content-right || y < 0px) ? -1
+        (root.no-listing || root.view.unavailable || x < Tokens.gutter || x > root.content-right || y < 0px) ? -1
             : root.item-at-content-point(x, y - rows-scroll.content-y, root.item-grid);
     }
 
@@ -1259,6 +1315,7 @@ export component PanelComponent inherits Rectangle {
             tab-drag-active: root.drag-active;
             new-tab-tooltip: Strings.tab-new-tooltip;
             show-tooltip: root.tab-tooltip-enabled;
+            drop-index: root.file-drop-tab;
             reorder-here: root.tab-mode == 1 && root.drag-active
                 && root.drag-over && root.drag-in-bar;
             // Drag cursor in the list's CONTENT position (plain values only:
@@ -1318,8 +1375,8 @@ export component PanelComponent inherits Rectangle {
                 spacing: root.tab-mode == 0 ? 6px : 0px;
 
         // ===== Tab strip =====
-        // Wrapped in a horizontal layout containing:
-        //  - a horizontally scrollable Flickable (tabs + "+" button)
+        // A horizontally scrollable tab list with fixed actions that follow
+        // its last entry while there is enough room.
         // (The "split" and "x close panel" tokens live in the
         // nav bar, same location in all bar modes.)
         // Collapsed when the tab bar is vertical or hidden:
@@ -1381,13 +1438,13 @@ export component PanelComponent inherits Rectangle {
                     y: 0;
                     width: parent.width;
                     height: parent.height;
-                    content-width: max(self.width, tabs-row.preferred-width);
+                    content-width: max(self.width, tab-actions.tabs-extent + tab-actions.width);
                     content-height: self.height;
                     interactive: false;
-                    // Smooth scrolling driven by the chevrons + scroll-into-view
-                    // (SOLE writers of `content-x` → no contention, no
-                    // cycle: `tabs-row`'s layout does not depend on `content-x`).
-                    animate content-x { duration: 120ms; easing: ease-out; }
+                    // Chevrons and reveal use the same viewport; bounds changes
+                    // clamp stale offsets after a resize, closure or group fold.
+                    // Geometry stays independent of the animated content offset.
+                    animate content-x { duration: root.tabs-overflow ? 120ms : 0ms; easing: ease-out; }
                     // Reports scrolling to the bridge (insertion hit-test for a
                     // tab received from another instance). `content-x` is a
                     // PLAIN property already observed (can-scroll-left/right) → the
@@ -1402,6 +1459,7 @@ export component PanelComponent inherits Rectangle {
                             active-index: root.tab-state.active;
                             show-tooltip: root.tab-tooltip-enabled;
                             tab-drag-active: root.drag-active;
+                            drop-index: root.file-drop-tab;
                             clicked(i, m) => { root.tab-pointer-click(i, m); }
                             closed(i) => { root.tab-close-request(i); }
                             context(i, x, y) => { root.tab-context-request(i, x, y); }
@@ -1411,13 +1469,6 @@ export component PanelComponent inherits Rectangle {
                             group-clicked(id, m) => { root.group-pointer-selection(id, m); }
                             group-context(id, x, y) => { root.group-context-request(id, x, y); }
                         }
-                        // The "+" button belongs to the fixed right-hand cluster and
-                        // stays visible even when the tabs overflow.
-                        // Spacer = overlay cluster width: reserves room on
-                        // the right so the LAST tab (and its close button) clears the
-                        // cluster instead of being half-hidden under it. Also extends
-                        // the Flickable's scroll range accordingly.
-                        Rectangle { width: root.tab-cluster-w; }
                     }
                     // Drop preview line — out-of-layout OVERLAY (doesn't shift the
                     // tabs → no binding cycle). At the claimed gap `tab-drop-x`
@@ -1442,86 +1493,19 @@ export component PanelComponent inherits Rectangle {
                     background: @linear-gradient(90deg,
                         Theme.toolbar 0%, Theme.toolbar.with-alpha(0.0) 100%);
                 }
-                // RIGHT scroll cluster: OVERLAY within `tabs-area` (not
-                // in the row's layout) → does NOT affect `tabs-area.width`,
-                // hence no `tabs-overflow ↔ width` loop. Visible only on
-                // overflow. Fades toward `Theme.toolbar` on the left (dissolves the
-                // tabs) then an opaque zone under the 2 chevrons (legible). The
-                // chevrons carry their own TouchArea → clickable; the fade (to
-                // their left) lets wheel/clicks pass through.
-                if root.tabs-overflow : Rectangle {
-                    x: parent.width - self.width;
-                    y: 0;
-                    width: 62px;
-                    height: parent.height;
-                    background: @linear-gradient(90deg,
-                        Theme.toolbar.with-alpha(0.0) 0%,
-                        Theme.toolbar 22%,
-                        Theme.toolbar 100%);
-                    // Guard placed below the chevrons: it captures clicks and wheel
-                    // events over the whole area without forwarding them to the
-                    // tabs underneath. Declared before the chevrons, it leaves
-                    // them clickable on top.
-                    TouchArea {
-                        clicked => { root.click-off-tabs(); }
-                        scroll-event(ev) => {
-                            if (root.overlay-open) { return accept; }
-                            if (ev.delta-y < 0 || ev.delta-x < 0) { root.tab-wheel(true); return accept; }
-                            if (ev.delta-y > 0 || ev.delta-x > 0) { root.tab-wheel(false); return accept; }
-                            return reject;
-                        }
+                tab-actions := TabStripActions {
+                    tabs: root.view.tabs;
+                    available-width: parent.width;
+                    can-scroll-left: root.can-scroll-left;
+                    can-scroll-right: root.can-scroll-right;
+                    overlay-open: root.overlay-open;
+                    new-tab => { root.tab-new-request(); }
+                    scroll(forward) => {
+                        root.click-off-tabs();
+                        if forward { root.tabs-scroll-right(); } else { root.tabs-scroll-left(); }
                     }
-                    HorizontalLayout {
-                        x: 10px;
-                        width: 50px;
-                        height: parent.height;
-                        spacing: 2px;
-                        TabScrollButton {
-                            icon: @image-url("../../assets/icons/chevron-left.svg");
-                            tooltip-text: Strings.tab-scroll-left;
-                            enabled: root.can-scroll-left;
-                            clicked => { root.click-off-tabs(); root.tabs-scroll-left(); }
-                        }
-                        TabScrollButton {
-                            icon: @image-url("../../assets/icons/chevron-right.svg");
-                            tooltip-text: Strings.tab-scroll-right;
-                            enabled: root.can-scroll-right;
-                            clicked => { root.click-off-tabs(); root.tabs-scroll-right(); }
-                        }
-                    }
-                }
-            }
-
-            // The scroll chevrons are overlaid within `tabs-area`, outside
-            // this layout, to avoid a width ↔ overflow dependency.
-
-            // "+" button outside the Flickable, hence always visible.
-            Rectangle {
-                width: 28px;
-                height: 26px;
-                y: (parent.height - self.height) / 2;
-                border-radius: 5px;
-                background: new-touch.has-hover ? Theme.alternate-background : transparent;
-                Image {
-                    source: @image-url("../../assets/icons/plus.svg");
-                    width: 13px;
-                    height: 13px;
-                    colorize: Theme.foreground;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-                new-touch := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { root.tab-new-request(); }
-                    changed has-hover => {
-                        if (self.has-hover && Strings.tab-new-tooltip != "") {
-                            Tip.text = Strings.tab-new-tooltip;
-                            Tip.x = self.absolute-position.x;
-                            Tip.y = self.absolute-position.y + self.height + 4px;
-                        } else if (Tip.text == Strings.tab-new-tooltip) {
-                            Tip.text = "";
-                        }
-                    }
+                    background-clicked => { root.click-off-tabs(); }
+                    wheel(forward) => { root.tab-wheel(forward); }
                 }
             }
 
@@ -1555,65 +1539,21 @@ export component PanelComponent inherits Rectangle {
                 width: min(nav-bar.width, nav-bar.tool-columns * 36px - 4px);
                 height: nav-bar.tools-height;
 
-            NavIconButton {
-                x: 0px;
-                y: 0px;
-                enabled: !root.group-page && root.view.can-go-back;
-                icon: @image-url("../../assets/icons/chevron-left.svg");
-                tooltip-text: Strings.nav-prev;
-                clicked => { root.cancel-address-edit(); root.click-off-tabs(); root.go-back(); }
-            }
-            NavIconButton {
-                x: mod(1, nav-bar.tool-columns) * 36px;
-                y: floor(1 / nav-bar.tool-columns) * 32px;
-                enabled: !root.group-page && root.view.can-go-forward;
-                icon: @image-url("../../assets/icons/chevron-right.svg");
-                tooltip-text: Strings.nav-next;
-                clicked => { root.cancel-address-edit(); root.click-off-tabs(); root.go-forward(); }
-            }
-            NavIconButton {
-                x: mod(2, nav-bar.tool-columns) * 36px;
-                y: floor(2 / nav-bar.tool-columns) * 32px;
-                icon: @image-url("../../assets/icons/arrow-up.svg");
-                tooltip-text: Strings.nav-parent;
-                enabled: !root.group-page;
-                clicked => { root.cancel-address-edit(); root.click-off-tabs(); root.go-parent(); }
-            }
-            NavIconButton {
-                x: mod(3, nav-bar.tool-columns) * 36px;
-                y: floor(3 / nav-bar.tool-columns) * 32px;
-                icon: @image-url("../../assets/icons/refresh.svg");
-                tooltip-text: Strings.nav-refresh;
-                enabled: !root.group-page;
-                clicked => { root.cancel-address-edit(); root.click-off-tabs(); root.refresh(); }
-            }
-            // Arrangement and preview options share a compact display menu.
-            NavIconButton {
-                x: mod(4, nav-bar.tool-columns) * 36px;
-                y: floor(4 / nav-bar.tool-columns) * 32px;
-                icon: root.view.grid-mode
-                    ? @image-url("../../assets/icons/grid.svg")
-                    : @image-url("../../assets/icons/list.svg");
-                tooltip-text: Strings.view-mode-tooltip;
-                enabled: !root.group-page;
-                dismiss-bump: false;
-                clicked-at(mx, my) => {
-                    root.cancel-address-edit();
-                    root.click-off-tabs();
-                    root.open-display-menu(mx, my);
-                }
-            }
-            // Shows / hides hidden files, per view. The icon
-            // reflects the CURRENT state: eye = hidden files shown; crossed-out eye = hidden.
-            NavIconButton {
-                x: mod(5, nav-bar.tool-columns) * 36px;
-                y: floor(5 / nav-bar.tool-columns) * 32px;
-                icon: root.view.show-hidden
-                    ? @image-url("../../assets/icons/eye.svg")
-                    : @image-url("../../assets/icons/eye-off.svg");
-                tooltip-text: Strings.show-hidden-tooltip;
-                enabled: !root.group-page;
-                clicked => { root.cancel-address-edit(); root.click-off-tabs(); root.toggle-show-hidden(); }
+            ViewNavigation {
+                x: 0px; y: 0px; width: parent.width;
+                columns: nav-bar.tool-columns;
+                navigation-enabled: !root.group-page;
+                listing-enabled: !root.no-listing;
+                can-back: root.view.can-go-back;
+                can-forward: root.view.can-go-forward;
+                grid: root.view.grid-mode;
+                hidden: root.view.show-hidden;
+                back => { root.cancel-address-edit(); root.click-off-tabs(); root.go-back(); }
+                forward => { root.cancel-address-edit(); root.click-off-tabs(); root.go-forward(); }
+                parent-folder => { root.cancel-address-edit(); root.click-off-tabs(); root.go-parent(); }
+                refresh => { root.cancel-address-edit(); root.click-off-tabs(); root.refresh(); }
+                display-options(x, y) => { root.cancel-address-edit(); root.click-off-tabs(); root.open-display-menu(x, y); }
+                toggle-hidden => { root.cancel-address-edit(); root.click-off-tabs(); root.toggle-show-hidden(); }
             }
             // Tab bar position: 3-option dropdown menu
             // (top / left / right). The icon reflects the current state via a
@@ -1641,354 +1581,40 @@ export component PanelComponent inherits Rectangle {
             }
             }
 
-            // Path bar: two modes.
-            //  - Display (default): breadcrumb of clickable segments.
-            //    Clicking a segment → navigate-to(segment.path). Clicking the
-            //    empty area on the right → switches to edit mode.
-            //  - Edit: TextInput (type an arbitrary path). Enter
-            //    submits, Escape cancels. Usual file manager pattern (Ctrl+L to edit).
-            Rectangle {
+            address := PathBar {
                 x: nav-bar.address-x;
                 y: nav-bar.address-y;
                 width: max(0px, nav-bar.width - self.x
                     - (nav-bar.wrap-actions ? 0px : nav-bar.actions-width + 4px));
                 height: 28px;
-                // Visual frame (background + rounded corners) WITHOUT clip: a clip with
-                // border-radius forces an offscreen layer rendered at a
-                // fractional size → VERY BLURRY URL bar. The clip is carried by
-                // the inner rectangular wrapper (scissor, crisp).
-                background: Theme.alternate-background;
-                border-radius: 4px;
-                border-width: root.path-edit-mode ? 1px : 0;
-                border-color: Theme.accent-background;
-
-                url-clip := Rectangle {
-                width: 100%;
-                height: 100%;
-                clip: true;
-
-                // --- DISPLAY mode: breadcrumbs ---
-                if root.group-page : TouchArea {
-                    clicked => { root.click-off-tabs(); }
-                    Text {
-                        x: 8px; y: 0px; width: max(0px, parent.width - 16px); height: parent.height;
-                        text: root.tab-state.group-name; font-size: 12px;
-                        color: Theme.foreground.with-alpha(0.65); overflow: elide;
-                        horizontal-alignment: left; vertical-alignment: center;
-                    }
-                }
-                if !root.path-edit-mode && !root.group-page : TouchArea {
-                    // Click on the empty area (not on a segment) → edit mode.
-                    clicked => {
-                        root.edit-address();
-                    }
-                    // Right-click → enters edit mode (pre-filled field) + Paste/Copy
-                    // menu, so "Paste" fills the field.
-                    pointer-event(ev) => {
-                        if (ev.kind == PointerEventKind.down
-                                && ev.button == PointerEventButton.right) {
-                            root.edit-address-menu(
-                                self.absolute-position.x + self.mouse-x,
-                                self.absolute-position.y + self.mouse-y);
-                        }
-                    }
-                    // The trail is kept END-aligned as soon as it overflows.
-                    // A view narrowed by its splitter then hides the start of
-                    // the path instead of its last segments — the folder being
-                    // looked at is what identifies the view, the drive it sits
-                    // on rarely is.
-                    crumbs-flick := Flickable {
-                        width: parent.width;
-                        height: parent.height;
-                        content-width: max(self.width, crumbs-row.preferred-width);
-                        content-height: self.height;
-                        interactive: false;
-                        // Zero while the trail fits, so a wide view keeps it
-                        // against the left edge exactly as before. Nothing else
-                        // writes this property, and `crumbs-row` never reads it,
-                        // so the binding cannot feed back into the layout that
-                        // produces it.
-                        content-x: min(0px, self.width - self.content-width);
-
-                        crumbs-row := HorizontalLayout {
-                            padding-left: 6px;
-                            padding-right: 6px;
-                            spacing: 0px;
-                            alignment: start;
-                            for crumb[ci] in root.view.crumbs : HorizontalLayout {
-                                spacing: 0px;
-                                // "›" separator between segments (not before the first).
-                                if ci > 0 : Rectangle {
-                                    width: 16px;
-                                    Image {
-                                        source: @image-url("../../assets/icons/chevron-right.svg");
-                                        width: 11px;
-                                        height: 11px;
-                                        x: (parent.width - self.width) / 2;
-                                        y: (parent.height - self.height) / 2;
-                                        colorize: Theme.foreground.with-alpha(0.4);
-                                    }
-                                    TouchArea {
-                                        // A separator is not a destination, so a
-                                        // left click on it opens the path for
-                                        // editing. Unlike every other way in, it
-                                        // selects nothing and leaves the caret at
-                                        // the end: clicking between two segments
-                                        // reads as carrying on from the current
-                                        // path, not as replacing it.
-                                        //
-                                        // It has to say so itself. This area
-                                        // exists for the right-click menu, and a
-                                        // TouchArea swallows every button it is
-                                        // given, so without a handler the click
-                                        // would not reach the catch-all behind
-                                        // the trail either.
-                                        clicked => {
-                                            root.edit-address-at-end();
-                                        }
-                                        pointer-event(ev) => {
-                                            if (ev.kind == PointerEventKind.down
-                                                    && ev.button == PointerEventButton.right) {
-                                                root.edit-address-menu(
-                                                    self.absolute-position.x + self.mouse-x,
-                                                    self.absolute-position.y + self.mouse-y);
-                                            }
-                                        }
-                                    }
-                                }
-                                crumb-rect := Rectangle {
-                                    height: parent.height;
-                                    border-radius: 3px;
-                                    background: crumb-touch.has-hover
-                                        ? Theme.accent-background.with-alpha(0.18)
-                                        : transparent;
-                                    HorizontalLayout {
-                                        padding-left: 5px;
-                                        padding-right: 5px;
-                                        Text {
-                                            text: crumb.label;
-                                            font-size: 12px;
-                                            color: Theme.foreground;
-                                            vertical-alignment: center;
-                                        }
-                                    }
-                                    crumb-touch := TouchArea {
-                                        clicked => {
-                                            let path: string = crumb.path;
-                                            root.click-off-tabs();
-                                            root.navigate-to(path);
-                                        }
-                                        pointer-event(ev) => {
-                                            if (ev.kind == PointerEventKind.down
-                                                    && ev.button == PointerEventButton.right) {
-                                                root.edit-address-menu(
-                                                    self.absolute-position.x + self.mouse-x,
-                                                    self.absolute-position.y + self.mouse-y);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // --- EDIT mode: TextInput + "confirm" button on the right ---
-                if root.path-edit-mode : Rectangle {
-                    Timer {
-                        interval: 1ms;
-                        running: root.address-select-pending || root.address-caret-end-pending;
-                        triggered => {
-                            url-input.focus();
-                            if (root.address-select-pending) {
-                                url-input.select-all();
-                            } else {
-                                // Both offsets at the very end leaves a caret
-                                // and no selection. The offsets are counted in
-                                // bytes, which is why the length comes from
-                                // Rust and not from `character-count`.
-                                url-input.set-selection-offsets(
-                                    TextMetrics.byte-length(url-input.text),
-                                    TextMetrics.byte-length(url-input.text));
-                            }
-                            root.address-select-pending = false;
-                            root.address-caret-end-pending = false;
-                        }
-                    }
-                    // Right-click thread BEHIND the TextInput: the latter only
-                    // handles the left button (cursor/selection), so the
-                    // right-click falls through here → Paste/Copy menu.
-                    TouchArea {
-                        pointer-event(ev) => {
-                            if (ev.kind == PointerEventKind.down
-                                    && ev.button == PointerEventButton.right) {
-                                root.open-url-menu(
-                                    self.absolute-position.x + self.mouse-x,
-                                    self.absolute-position.y + self.mouse-y);
-                            }
-                        }
-                    }
-                    // The field is wider than its frame as soon as the path
-                    // overflows, so it lives in a viewport that follows the
-                    // caret. Without this, extending a selection past the
-                    // right edge selects text that stays invisible. The
-                    // rename field gets the same behaviour from `LineEdit`,
-                    // whose chrome would be out of place inside this bar.
-                    url-flick := Flickable {
-                        x: 8px;
-                        y: 0;
-                        // Leaves room for the confirm button (28px) on the right.
-                        width: parent.width - 8px - 30px;
-                        height: parent.height;
-                        // Dragging scrolls the text selection, never the
-                        // viewport: the caret alone drives it.
-                        interactive: false;
-                        content-width: max(self.width, url-input.preferred-width);
-                        content-height: self.height;
-                        url-input := EditTextInput {
-                            width: parent.content-width;
-                            height: parent.height;
-                            // Keeps the caret inside the frame. `content-x` is
-                            // negative or zero, so the caret sits on screen at
-                            // `cursor.x + content-x`.
-                            cursor-position-changed(cursor) => {
-                                if (cursor.x + url-flick.content-x < 0px) {
-                                    url-flick.content-x = -cursor.x;
-                                } else if (cursor.x + url-flick.content-x
-                                        > url-flick.width - 2px) {
-                                    url-flick.content-x =
-                                        url-flick.width - 2px - cursor.x;
-                                }
-                            }
-                            // Shared text (initialized to the current path on entering
-                            // edit mode; replaceable via "Paste").
-                            text <=> root.url-edit-text;
-                            font-size: 12px;
-                            color: Theme.foreground;
-                            single-line: true;
-                            vertical-alignment: center;
-                            selection-background-color: Theme.accent-background.with-alpha(0.5);
-                            selection-foreground-color: Theme.foreground;
-                            init => {
-                                self.copy-seen = root.url-copy-serial;
-                                self.paste-seen = root.url-paste-serial;
-                            }
-                            // "Copy" in the URL menu acts on the SELECTION, like
-                            // this field's own Ctrl+C — copying the whole path
-                            // whatever was highlighted made selecting part of it
-                            // pointless. Only the field knows its selection, and
-                            // the menu lives at window level, out of reach of it;
-                            // the menu therefore bumps a counter and the field
-                            // acts on it. Same broadcast idiom as `Dismiss`.
-                            //
-                            // The snapshot taken on entry keeps edit mode from
-                            // copying on its own: only a counter that moved after
-                            // the field became active is a request.
-                            property <int> copy-seen;
-                            property <int> copy-request: root.url-copy-serial;
-                            changed copy-request => {
-                                if (self.copy-request > self.copy-seen) {
-                                    self.copy-seen = self.copy-request;
-                                    self.copy();
-                                }
-                            }
-                            // Same reasoning for "Paste": handing the clipboard to
-                            // the field through its text replaced the whole line,
-                            // where the toolkit's own paste drops it at the caret
-                            // and replaces just the selection — what every text
-                            // field does, and what Ctrl+V here already did.
-                            property <int> paste-seen;
-                            property <int> paste-request: root.url-paste-serial;
-                            changed paste-request => {
-                                if (self.paste-request > self.paste-seen) {
-                                    self.paste-seen = self.paste-request;
-                                    self.paste();
-                                }
-                            }
-                            // Focus loss → exits edit mode without navigating
-                            // ("cancel on blur"). BUT not if the URL menu is
-                            // open (right-click → menu): we must stay in edit mode
-                            // so "Paste" fills the field.
-                            changed has-focus => {
-                                if (self.has-focus) {
-                                    root.reset-tab-selection();
-                                } else if (!root.url-menu-open) {
-                                    root.path-edit-mode = false;
-                                }
-                            }
-                            accepted => {
-                                let path: string = self.text;
-                                root.path-edit-mode = false;
-                                root.reset-tab-selection();
-                                root.activate();
-                                root.navigate-to(path);
-                                root.request-focus();
-                            }
-                            key-pressed(event) => {
-                                if (event.text == Key.Escape) {
-                                    root.path-edit-mode = false;
-                                    root.request-focus();
-                                    return accept;
-                                }
-                                // Shared editing shortcuts (see EditTextInput):
-                                // this field overrides `key-pressed`, so it must
-                                // call them explicitly.
-                                if (self.edit-shortcut(event)) { return accept; }
-                                return reject;
-                            }
-                        }
-                    }
-
-                    // "Confirm" button: applies the entered path and exits
-                    // edit mode (equivalent to Enter), clickable.
-                    Rectangle {
-                        width: 22px;
-                        height: 22px;
-                        x: parent.width - 26px;
-                        y: (parent.height - self.height) / 2;
-                        border-radius: 4px;
-                        background: validate-touch.has-hover
-                            ? Theme.accent-background
-                            : Theme.accent-background.with-alpha(0.85);
-                        Image {
-                            source: @image-url("../../assets/icons/check.svg");
-                            width: 13px;
-                            height: 13px;
-                            colorize: Theme.accent-foreground;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        validate-touch := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => {
-                                let path: string = url-input.text;
-                                root.path-edit-mode = false;
-                                root.reset-tab-selection();
-                                root.activate();
-                                root.close-ctx-menu();
-                                root.navigate-to(path);
-                                root.request-focus();
-                            }
-                        }
-                    }
-                    // A click on the editing field is consumed by TextInput.
-                    // While its context menu is open, the first click dismisses
-                    // the menu, as it does over the rest of the window.
-                    if root.url-menu-open : TouchArea {
-                        pointer-event(ev) => {
-                            if (ev.kind == PointerEventKind.down
-                                    && ev.button == PointerEventButton.left) {
-                                root.close-ctx-menu();
-                            } else if (ev.kind == PointerEventKind.down
-                                    && ev.button == PointerEventButton.right) {
-                                root.open-url-menu(
-                                    self.absolute-position.x + self.mouse-x,
-                                    self.absolute-position.y + self.mouse-y);
-                            }
-                        }
-                    }
-                }
-                } // closes url-clip (rectangular clip wrapper = crisp)
+                current-path: root.view.current-path;
+                crumbs: root.view.crumbs;
+                read-only: root.group-page;
+                display-label: root.tab-state.group-name;
+                path-edit-mode <=> root.path-edit-mode;
+                url-edit-text <=> root.url-edit-text;
+                url-menu-open: root.url-menu-open;
+                url-copy-serial: root.url-copy-serial;
+                url-paste-serial: root.url-paste-serial;
+                suggestions: root.url-suggestions;
+                suggestion-ghost: root.url-suggestion-ghost;
+                suggestion-can-complete: root.url-can-complete;
+                suggestion-index <=> root.url-suggestion-index;
+                url-caret-serial: root.url-caret-serial;
+                url-chosen-serial: root.url-chosen-serial;
+                text-typed(text) => { root.url-text-typed(text); }
+                list-geometry(x, y, w) => { root.url-list-geometry(x, y, w); }
+                complete-requested => { root.url-complete-requested(); }
+                suggestions-dismissed => { root.url-suggestions-dismissed(); }
+                browse-requested => { root.url-browse-requested(); }
+                suggestion-pointed(entry) => { root.url-suggestion-pointed(entry); }
+                interacted => { root.click-off-tabs(); }
+                editor-focused => { root.reset-tab-selection(); }
+                activated => { root.activate(); }
+                request-focus => { root.request-focus(); }
+                close-ctx-menu => { root.close-ctx-menu(); }
+                open-url-menu(x, y) => { root.open-url-menu(x, y); }
+                navigate-to(path) => { root.navigate-to(path); }
             }
 
             HorizontalLayout {
@@ -2162,7 +1788,7 @@ export component PanelComponent inherits Rectangle {
         // By-NAME type-ahead filter: magnifying glass + the field, shown as soon
         // as text is entered. Emptying the field closes it, and so does Escape
         // (see key-scope).
-        if !root.group-page && (root.view.search-recursive || (root.active && (root.filter-text != "" || root.filter-forced))) && !root.view.ext-filter-on : FilterBar {
+        if !root.no-listing && (root.view.search-recursive || (root.active && (root.filter-text != "" || root.filter-forced))) && !root.view.ext-filter-on : FilterBar {
             icon: @image-url("../../assets/icons/search.svg");
             text: root.view.search-recursive ? root.view.search-query : root.filter-text;
             editable: root.active;
@@ -2178,7 +1804,7 @@ export component PanelComponent inherits Rectangle {
         // By-EXTENSION filter: funnel + the field (hint "jpg, png" if empty).
         // Activated from the columns menu. Its "x" turns the mode off, which
         // emptying the field does not, so this bar keeps one.
-        if !root.group-page && root.view.ext-filter-on : FilterBar {
+        if !root.no-listing && root.view.ext-filter-on : FilterBar {
             icon: @image-url("../../assets/icons/filter.svg");
             text: root.view.ext-filter;
             hint: Strings.ext-filter-placeholder;
@@ -2208,14 +1834,14 @@ export component PanelComponent inherits Rectangle {
                 root.view.content-width + Tokens.gutter-content + 8px;
             // A 6px threshold absorbs residual rounding and spacing to
             // avoid a scrollbar almost as wide as the viewport.
-            property <bool> needs-hscroll: !root.group-page && !root.view.grid-mode && total-col-w > self.width + 6px;
+            property <bool> needs-hscroll: !root.no-listing && !root.view.grid-mode && total-col-w > self.width + 6px;
 
             flickable := Flickable {
                 x: 0;
                 y: 0;
                 width: parent.width;
-                height: parent.height - (parent.needs-hscroll ? 10px : 0px);
-                content-width: root.group-page || root.view.grid-mode ? self.width : max(self.width, parent.total-col-w);
+                height: parent.height - (parent.needs-hscroll ? root.scrollbar-strip : 0px);
+                content-width: root.no-listing || root.view.grid-mode ? self.width : max(self.width, parent.total-col-w);
                 content-height: self.height;
                 // `interactive: false`: otherwise the Flickable captures the
                 // drags and the rubber-band no longer receives anything. Horizontal
@@ -2232,8 +1858,8 @@ export component PanelComponent inherits Rectangle {
                     // a flat header topping a thin hairline.
                     Rectangle {
                         background: transparent;
-                        visible: !root.group-page;
-                        height: root.group-page ? 0px : root.header-height;
+                        visible: !root.no-listing;
+                        height: root.no-listing ? 0px : root.header-height;
                         clip: root.view.grid-mode;
                         // Thin hairline separating header / list.
                         Rectangle {
@@ -2259,6 +1885,27 @@ export component PanelComponent inherits Rectangle {
                                     font-weight: 600;
                                     color: Theme.accent-background;
                                     vertical-alignment: center;
+                                }
+                            }
+                        }
+                        // The free band right of the last header reads as part
+                        // of the header strip, so it offers the same menu. Laid
+                        // under the headers, which keep their own gestures.
+                        TouchArea {
+                            x: 0px;
+                            y: root.header-titles-y;
+                            width: parent.width;
+                            height: 30px;
+                            pointer-event(ev) => {
+                                if (ev.kind == PointerEventKind.down
+                                        && ev.button == PointerEventButton.right) {
+                                    root.activate();
+                                    root.open-columns-menu(
+                                        self.absolute-position.x + self.mouse-x,
+                                        self.absolute-position.y + self.mouse-y);
+                                } else if (ev.kind == PointerEventKind.down
+                                        && ev.button == PointerEventButton.left) {
+                                    root.click-off-tabs();
                                 }
                             }
                         }
@@ -2300,57 +1947,29 @@ export component PanelComponent inherits Rectangle {
                                 clicked-at(mx, my) => { root.click-off-tabs(); root.open-sort-menu(mx, my); }
                             }
                         }
-                        if !root.view.grid-mode : HorizontalLayout {
+                        file-columns := FileColumns {
+                            visible: !root.view.grid-mode;
                             y: root.header-titles-y;
-                            height: 30px;
-                            // Aligned with the rows' content (see FileItemView).
-                            padding-left: Tokens.gutter-content;
-                            padding-right: 8px;
-                            spacing: Tokens.col-gap;
-                            alignment: start;
-
-                            // Headers rendered dynamically based on their order and
-                            // visibility. The width is resolved via `width-of`, then
-                            // applied via `set-col-width` and persisted.
-                            for col[ci] in root.view.columns : ColumnHeader {
-                                column-width: root.width-of(col.id);
-                                label: col.label;
-                                column-id: col.id;
-                                active: !root.view.manual-order && root.view.sort-column == col.id;
-                                asc: root.view.sort-asc;
-                                index: ci;
-                                count: root.view.columns.length;
-                                offset: col.offset;
-                                col-drag-active: root.col-drag-active;
-                                col-drag-new-center: root.col-drag-center + root.col-drag-delta;
-                                col-drop-idx: root.col-drop-idx;
-                                interaction-start => { root.reset-tab-selection(); }
-                                clicked => {
-                                    root.click-off-tabs();
-                                    if (!root.view.manual-order) { root.sort-clicked(col.id); }
-                                }
-                                resized(w) => { root.set-col-width(col.id, w); }
-                                resize-finished => { root.column-resized(col.id, root.width-of(col.id)); }
-                                right-clicked(x, y) => { root.activate(); root.open-columns-menu(x, y); }
-                                reorder-start(center) => {
-                                    root.col-drag-active = true;
-                                    root.col-drag-id = col.id;
-                                    root.col-drag-center = center;
-                                    root.col-drag-delta = 0px;
-                                    root.col-drop-idx = -1;
-                                }
-                                reorder-move(delta) => { root.col-drag-delta = delta; }
-                                report-drop-target(t) => { root.col-drop-idx = t; }
-                                reorder-end(delta) => {
-                                    if (root.col-drag-active && root.col-drag-id != "") {
-                                        root.column-moved(root.col-drag-id, delta / 1px);
-                                    }
-                                    root.col-drag-active = false;
-                                    root.col-drag-id = "";
-                                    root.col-drag-delta = 0px;
-                                    root.col-drop-idx = -1;
-                                }
-                            }
+                            height: root.view.grid-mode ? 0px : 30px;
+                            columns: root.view.columns;
+                            sorting-enabled: !root.view.manual-order;
+                            sort-column: root.view.sort-column;
+                            sort-asc: root.view.sort-asc;
+                            col-name-width <=> root.col-name-width;
+                            col-path-width <=> root.col-path-width;
+                            col-size-width <=> root.col-size-width;
+                            col-modified-width <=> root.col-modified-width;
+                            col-created-width <=> root.col-created-width;
+                            col-ext-width <=> root.col-ext-width;
+                            col-resolution-width <=> root.col-resolution-width;
+                            col-depth-width <=> root.col-depth-width;
+                            col-age-width <=> root.col-age-width;
+                            interaction-start => { root.reset-tab-selection(); }
+                            clicked-header => { root.click-off-tabs(); }
+                            sort-clicked(id) => { root.sort-clicked(id); }
+                            column-resized(id, w) => { root.column-resized(id, w); }
+                            column-moved(id, delta) => { root.column-moved(id, delta); }
+                            context-menu(x, y) => { root.activate(); root.open-columns-menu(x, y); }
                         }
                     }
 
@@ -2370,14 +1989,13 @@ export component PanelComponent inherits Rectangle {
             // compatible with a mix of 28/76/… px. `rendered-rows` stays a
             // sub-model bounded to the viewport + overscan: virtualization is
             // preserved without ever approximating the geometry.
-            rows-scroll := Flickable {
-                visible: !root.group-page;
+            rows-scroll := FileViewport {
+                visible: !root.no-listing;
                 width: parent.width;
                 height: parent.height;
                 content-width: self.width;
-                content-height: max(self.height, root.rows-content-height);
-                interactive: false;
-                changed content-y => {
+                extent: root.rows-content-height;
+                viewport-changed => {
                     if (!root.zoom-adjusting) {
                         root.report-rows-viewport();
                         root.update-drag-hover-row();
@@ -2389,7 +2007,7 @@ export component PanelComponent inherits Rectangle {
                     // width independent of the vertical bands and read them from
                     // the delegate instead of looking up the full model again.
                     property <ItemRect> grid-rect: root.view.grid-mode
-                        ? root.grid-item-rect(root.item-grid, entry.model-index)
+                        ? root.grid-cell-rect(entry.model-index, entry.section)
                         : { left: 0px, top: 0px, width: 0px, height: 0px };
                     x: root.view.grid-mode ? self.grid-rect.left : 0px;
                     y: root.view.grid-mode ? self.grid-rect.top : entry.visual-y;
@@ -2405,7 +2023,6 @@ export component PanelComponent inherits Rectangle {
                     size: entry.size;
                     modified: entry.modified;
                     created: entry.created;
-                    is-dir: entry.is-dir;
                     is-symlink: entry.is-symlink;
                     content-remote: entry.content-remote;
                     is-share: entry.is-share;
@@ -2442,6 +2059,19 @@ export component PanelComponent inherits Rectangle {
                     col-age-width: root.col-age-width;
                     content-width: root.view.content-width;
                     columns: root.view.columns;
+                }
+                // Section headers sit in the band left above each section's
+                // first row. Clicks reach them through the view's pointer
+                // handling, like rows, and their hover comes from the view.
+                for section in root.view.sections : SectionHeaderView {
+                    x: 0px;
+                    y: section.top;
+                    width: rows-scroll.width;
+                    height: root.section-header-height;
+                    title: section.title;
+                    count: section.count;
+                    collapsed: section.collapsed;
+                    hovered: section.index == root.hovered-section;
                 }
             }
 
@@ -2491,6 +2121,26 @@ export component PanelComponent inherits Rectangle {
                     : Strings.tab-unavailable-hint;
             }
 
+            // An address naming a world no filesystem call reaches, such as a
+            // share served by the desktop itself. The tab does not travel
+            // there: it stays on its folder and this panel covers the view
+            // until the next navigation, since a tab holding something other
+            // than a path would leave its trail, its parent and its saved
+            // session describing a place that does not exist.
+            if root.foreign-uri != "" : ViewStatusMessage {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                icon: @image-url("../../assets/icons/network.svg");
+                icon-color: Theme.accent-background;
+                heading: Strings.uri-foreign-title;
+                detail: root.foreign-uri;
+                hint: Strings.uri-foreign-hint;
+                action-label: Strings.uri-foreign-open;
+                action => { root.foreign-uri-open(); }
+            }
+
             // SINGLE, STABLE TouchArea above the viewport: handles hover,
             // clicks (single / Ctrl / Shift / right / double) and rubber-band, by
             // resolving the item through the shared content point hit-test.
@@ -2499,13 +2149,13 @@ export component PanelComponent inherits Rectangle {
             sel-touch := TouchArea {
                 // This TouchArea covers the viewport to handle clicks, hover, and
                 // the selection rectangle without depending on virtualized rows.
-                // It reserves 14px on the right for the native scrollbar in case of
+                // It leaves the scrollbar strip on the right in case of
                 // overflow, and keeps x=0 to keep local coordinates
                 // aligned. `gutter-strip` covers the inset outside the clip.
                 x: 0;
                 y: 0;
-                width: !root.group-page && rows-scroll.content-height > rows-scroll.height
-                    ? parent.width - 14px
+                width: !root.no-listing && rows-scroll.content-height > rows-scroll.height
+                    ? parent.width - root.scrollbar-strip
                     : parent.width;
                 height: parent.height;
 
@@ -2606,11 +2256,7 @@ export component PanelComponent inherits Rectangle {
                         // in this panel rather than in the window, so the window's
                         // own cancel does not reach it; the header follows this
                         // flag going down and stops looking carried.
-                        if (root.col-drag-active) {
-                            root.col-drag-active = false;
-                            root.col-drag-id = "";
-                            root.col-drop-idx = -1;
-                        }
+                        file-columns.cancel-drag();
                         // And the middle-click auto-scroll, which ends on the
                         // middle button coming up: lose that release and the
                         // view scrolls on its own with nothing to stop it.
@@ -2649,7 +2295,7 @@ export component PanelComponent inherits Rectangle {
                     // The row under a stationary pointer changes during a scroll:
                     // a deferred rename must never target the old entry.
                     self.cancel-rename-candidate();
-                    if (root.group-page) { return accept; }
+                    if (root.no-listing) { return accept; }
                     // During a FILE DRAG: the wheel ALWAYS SCROLLS the
                     // hovered view (never zooms, even with Ctrl+drag) → reach an
                     // off-screen folder without releasing the drag. This branch
@@ -2705,7 +2351,7 @@ export component PanelComponent inherits Rectangle {
                 }
 
                 moved => {
-                    if (root.group-page) { return; }
+                    if (root.no-listing) { return; }
                     // Externalized drag (native OLE): we ignore any movement
                     // until the next press — otherwise `self.pressed` staying true
                     // (release consumed by the modal loop) would restart a
@@ -2805,7 +2451,7 @@ export component PanelComponent inherits Rectangle {
 
                 pointer-event(ev) => {
                     root.pointer-modifiers(ev.modifiers.control, ev.modifiers.shift);
-                    if (root.group-page) {
+                    if (root.no-listing) {
                         if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
                             root.click-off-tabs();
                         }
@@ -2917,7 +2563,13 @@ export component PanelComponent inherits Rectangle {
                             // columns) are NOT entry click zones: a
                             // left click there deselects (blank area).
                             let idx: int = root.item-index-at(self.mouse-x, self.mouse-y);
-                            if (idx < 0) {
+                            // A header band is blank to the rows but not to
+                            // the pointer: a click there folds its section.
+                            let section: int = idx < 0
+                                ? root.section-index-at(self.mouse-x, self.mouse-y) : -1;
+                            if (section >= 0) {
+                                root.section-toggle(section);
+                            } else if (idx < 0) {
                                 root.deselect-all();
                             } else if (ev.modifiers.control) {
                                 root.row-ctrl-clicked(idx);
@@ -2987,7 +2639,7 @@ export component PanelComponent inherits Rectangle {
                 }
 
                 double-clicked => {
-                    if (root.group-page) { return; }
+                    if (root.no-listing) { return; }
                     // An entry opens on a double-click only when the second click
                     // was a plain click. A gesture that dragged is a selection
                     // rectangle: two of them drawn quickly across the same row are
@@ -3010,24 +2662,37 @@ export component PanelComponent inherits Rectangle {
                         root.activate();
                         root.row-activated(idx);
                     } else if (self.mouse-x < Tokens.gutter) {
-                        // A double-click in the GUTTER selects everything, like
-                        // Ctrl+A. Deliberately not the other two dead regions a
-                        // single click uses to deselect: past the last column,
-                        // and below the last row. That last one covers most of
-                        // the view in a sparse folder, so landing in it by
-                        // accident and selecting every entry is a nuisance the
-                        // user did not ask for. The gutter is a narrow strip
-                        // nobody crosses without meaning to.
+                        // The GUTTER and the rest of the empty area each run
+                        // the action chosen for them in the settings, select
+                        // all and parent folder by default. They are kept
+                        // apart because the empty area below the last row
+                        // covers most of a sparse folder and is easy to hit,
+                        // while the gutter is a narrow strip nobody crosses
+                        // without meaning to.
                         //
                         // Same `mouse-x` the hover hit test uses, so the same
                         // frame: the gutter belongs to the scrolling content
                         // and slides out of reach when the view is scrolled
                         // right, exactly as the rest of the row does.
                         //
-                        // `activate` first, because the selection callback acts
-                        // on the ACTIVE view.
-                        root.activate();
-                        root.select-all();
+                        // `activate` first, because every action applies to
+                        // the ACTIVE view.
+                        if (root.gutter-double-click-action != "") {
+                            root.activate();
+                            root.double-click-action(root.gutter-double-click-action);
+                        }
+                    } else {
+                        // The generation bump above consumes this release, so
+                        // the second click of a quick pair on a header folds
+                        // the section here: every click counts, fast or slow.
+                        // A header is therefore never treated as empty area.
+                        let section: int = root.section-index-at(self.mouse-x, self.mouse-y);
+                        if (section >= 0) {
+                            root.section-toggle(section);
+                        } else if (root.empty-double-click-action != "") {
+                            root.activate();
+                            root.double-click-action(root.empty-double-click-action);
+                        }
                     }
                 }
             }
@@ -3131,145 +2796,83 @@ export component PanelComponent inherits Rectangle {
             // proportional to the gap between the mouse and the press point
             // (10px dead zone to stay still near the origin). The
             // two axes are independent → diagonal scrolling is possible.
-            Timer {
-                interval: 16ms;
-                running: root.mid-scroll-active;
-                triggered => {
-                    let dead: length = 10px;
-                    // --- Vertical (exact Flickable content-y) ---
-                    if (rows-scroll.content-height > rows-scroll.height) {
-                        let d: length = sel-touch.mouse-y - root.mid-origin-y;
-                        let eff: length = d > dead ? d - dead : (d < -dead ? d + dead : 0px);
-                        rows-scroll.content-y = clamp(
-                            rows-scroll.content-y - eff / 6, root.rb-min-vy, 0px);
-                    }
-                    // Horizontal (Flickable content-x) — FIXED reference ---
-                    if (flickable.content-width > flickable.width) {
-                        let dx: length = root.mid-cur-fx - root.mid-origin-fx;
-                        let effx: length = dx > dead ? dx - dead : (dx < -dead ? dx + dead : 0px);
-                        flickable.content-x = clamp(
-                            flickable.content-x - effx / 6,
-                            -(flickable.content-width - flickable.width), 0px);
-                    }
-                }
+            PanScroll {
+                active <=> root.mid-scroll-active;
+                origin-x: root.mid-origin-fx; origin-y: root.mid-origin-y;
+                current-x: root.mid-cur-fx; current-y: sel-touch.mouse-y;
+                scroll(dx, dy) => { root.scroll-rows(dx, dy, false); }
             }
         }
                 } // closes the VerticalLayout inside the Flickable
             } // closes Flickable
 
-            // ===== Custom horizontal scrollbar (visible on overflow) =====
-            if needs-hscroll : hscrollbar := Rectangle {
-                x: 0;
-                y: parent.height - 7px;
+            // ===== Horizontal scrollbar (visible on overflow) =====
+            // The shared scrollbar of the application, in the strip the
+            // Flickable leaves free below itself.
+            if needs-hscroll : ScrollHandle {
+                horizontal: true;
+                x: 0px;
+                y: parent.height - self.height;
                 width: parent.width;
-                height: 5px;
-                // TRANSPARENT track (no more background band): discreet, can
-                // no longer read as a dark line.
-                background: transparent;
-                border-radius: 2.5px;
-
-                property <length> thumb-w:
-                    max(30px, self.width * flickable.width / max(1px, flickable.content-width));
-
-                // Thumb: position driven by the Flickable's content-x.
-                Rectangle {
-                    x: -flickable.content-x
-                        / max(1px, flickable.content-width - flickable.width)
-                        * (hscrollbar.width - hscrollbar.thumb-w);
-                    y: 0;
-                    width: hscrollbar.thumb-w;
-                    height: parent.height;
-                    // Dimmed (0.22 at rest, formerly 0.4) → light indicator, not a
-                    // dark bar; crisp accent on hover/drag.
-                    background: thumb-touch.has-hover || thumb-touch.pressed
-                        ? Theme.accent-background.with-alpha(0.7)
-                        : Theme.foreground.with-alpha(0.22);
-                    border-radius: parent.border-radius;
-
-                    property <length> drag-start-x;
-                    property <length> drag-start-content-x;
-                    thumb-touch := TouchArea {
-                        mouse-cursor: pointer;
-                        pointer-event(ev) => {
-                            if (ev.button == PointerEventButton.left
-                                    && ev.kind == PointerEventKind.down) {
-                                root.reset-tab-selection();
-                                root.close-ctx-menu();
-                                parent.drag-start-x = self.absolute-position.x + self.mouse-x;
-                                parent.drag-start-content-x = flickable.content-x;
-                            }
-                        }
-                        moved => {
-                            if (self.pressed) {
-                                flickable.content-x = parent.drag-start-content-x
-                                    - (self.absolute-position.x + self.mouse-x - parent.drag-start-x)
-                                        / max(1px, hscrollbar.width - hscrollbar.thumb-w)
-                                        * (flickable.content-width - flickable.width);
-                            }
-                        }
-                    }
+                height: root.scrollbar-strip;
+                extent: flickable.content-width;
+                page: flickable.width;
+                offset <=> flickable.content-x;
+                grabbed => {
+                    root.reset-tab-selection();
+                    root.close-ctx-menu();
                 }
             }
 
-            // ===== Custom VERTICAL scrollbar (visible on vertical overflow) =====
-            // Pinned to the RIGHT edge of the VIEW (not the content) → ALWAYS visible,
-            // even when the columns overflow horizontally. Same
-            // style/logic as the
-            // custom horizontal scrollbar.
-            if !root.group-page && root.rb-min-vy < 0px : vscrollbar := Rectangle {
-                x: parent.width - 7px;
+            // ===== Vertical scrollbar (visible on vertical overflow) =====
+            // Pinned to the RIGHT edge of the VIEW (not the content) → ALWAYS
+            // visible, even when the columns overflow horizontally. Its
+            // offset is the rows' own `content-y`, whose lower bound is
+            // `rb-min-vy`: the extent and page given here yield that bound.
+            if !root.no-listing && root.rb-min-vy < 0px : ScrollHandle {
+                horizontal: false;
+                x: parent.width - self.width;
                 // Below the header band, whatever its height: in manual order
                 // it carries a pill above the column titles and is taller.
                 y: root.header-height + root.header-gap;
-                width: 5px;
-                // Stops above the hscrollbar.
+                width: root.scrollbar-strip;
+                // Stops above the horizontal scrollbar.
                 height: flickable.height - root.header-height - root.header-gap;
-                background: transparent;
-                border-radius: 2.5px;
-
-                property <length> thumb-h:
-                    max(30px, self.height * rows-scroll.height / max(1px, rows-scroll.content-height));
-
-                Rectangle {
-                    x: 0;
-                    // Position driven by content-y (∈ [rb-min-vy, 0]).
-                    y: -rows-scroll.content-y
-                        / max(1px, rows-scroll.content-height - rows-scroll.height)
-                        * (vscrollbar.height - vscrollbar.thumb-h);
-                    width: parent.width;
-                    height: vscrollbar.thumb-h;
-                    background: vthumb-touch.has-hover || vthumb-touch.pressed
-                        ? Theme.accent-background.with-alpha(0.7)
-                        : Theme.foreground.with-alpha(0.22);
-                    border-radius: parent.border-radius;
-
-                    property <length> drag-start-y;
-                    property <length> drag-start-content-y;
-                    vthumb-touch := TouchArea {
-                        mouse-cursor: pointer;
-                        pointer-event(ev) => {
-                            if (ev.button == PointerEventButton.left
-                                    && ev.kind == PointerEventKind.down) {
-                                root.reset-tab-selection();
-                                root.close-ctx-menu();
-                                parent.drag-start-y = self.absolute-position.y + self.mouse-y;
-                                parent.drag-start-content-y = rows-scroll.content-y;
-                            }
-                        }
-                        moved => {
-                            if (self.pressed) {
-                                rows-scroll.content-y = clamp(
-                                    parent.drag-start-content-y
-                                        - (self.absolute-position.y + self.mouse-y - parent.drag-start-y)
-                                            / max(1px, vscrollbar.height - vscrollbar.thumb-h)
-                                            * (rows-scroll.content-height - rows-scroll.height),
-                                    root.rb-min-vy, 0px);
-                            }
-                        }
-                    }
+                extent: rows-scroll.content-height;
+                page: rows-scroll.height;
+                offset <=> rows-scroll.content-y;
+                grabbed => {
+                    root.reset-tab-selection();
+                    root.close-ctx-menu();
                 }
             }
-        } // closes the wrapper Rectangle (Flickable + scrollbar)
+
+            // ===== Preview of a file =====
+            // Declared last so it lies above the headers, the rows and their
+            // touch area: the pointer reaches the preview, never a hidden row.
+            if root.preview-page : PreviewPane {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                preview: root.preview;
+                open-file => { root.preview-open(); }
+                show-in-folder => { root.preview-show-in-folder(); }
+                take-focus => { root.click-off-tabs(); }
+                turn-page(delta) => { root.preview-turn(delta); }
+                step-file(delta) => { root.preview-step(delta); }
+                detach => { root.preview-detach(); }
+                active: root.active;
+                list-keyboard: root.list-keyboard;
+                find-request: root.preview-find-request;
+                text-focus-request: root.preview-text-focus-request;
+                text-focused => { root.leave-tab-selection(); }
+                // Resolved like a key typed in the filter field.
+                app-key(event) => { return root.filter-key(event); }
+                leave => { root.preview-leave(); }
+                find(query, from, forward) => { return root.preview-find(query, from, forward); }
+            }
+        } // closes the wrapper Rectangle (Flickable + scrollbars)
 
         // ===== Footer =====
         HorizontalLayout {
@@ -3294,6 +2897,7 @@ export component PanelComponent inherits Rectangle {
             tab-drag-active: root.drag-active;
             new-tab-tooltip: Strings.tab-new-tooltip;
             show-tooltip: root.tab-tooltip-enabled;
+            drop-index: root.file-drop-tab;
             reorder-here: root.tab-mode == 2 && root.drag-active
                 && root.drag-over && root.drag-in-bar;
             cursor-in-bar-y: root.drag-abs-y - root.vtabs-col-y;
@@ -3360,7 +2964,7 @@ export component PanelComponent inherits Rectangle {
         property <bool> taken-by-double: false;
 
         pointer-event(ev) => {
-            if (root.group-page) {
+            if (root.no-listing) {
                 if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
                     root.click-off-tabs();
                 }
@@ -3393,21 +2997,20 @@ export component PanelComponent inherits Rectangle {
         }
 
         // Same gesture as the inner gutter: this strip is the outer half of
-        // the very same left margin, and just as narrow, so a double-click
-        // here selects everything too. The large blank area below the last
-        // row is excluded on both sides (see `sel-touch`).
+        // the very same left margin, so it runs the gutter's action too (see
+        // `sel-touch`).
         double-clicked => {
-            if (root.group-page) { return; }
-            if (self.dragging) {
+            if (root.no-listing) { return; }
+            if (self.dragging || root.gutter-double-click-action == "") {
                 return;
             }
             self.taken-by-double = true;
             root.activate();
-            root.select-all();
+            root.double-click-action(root.gutter-double-click-action);
         }
 
         moved => {
-            if (root.group-page) { return; }
+            if (root.no-listing) { return; }
             if (self.pressed) {
                 if (!self.dragging
                         && (abs(self.mouse-x - root.list-inset-x - self.down-x) > 4px

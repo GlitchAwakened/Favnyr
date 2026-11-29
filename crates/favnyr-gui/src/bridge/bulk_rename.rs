@@ -64,14 +64,9 @@ fn dismiss_dialog(window: &MainWindow, state: &AppState) {
 }
 
 pub(super) fn open(window: &MainWindow, state: &AppState, sources: Vec<PathBuf>) {
+    // The preview never touches the disk, so the dialog opens whatever runs;
+    // only the launch checks the operations in flight.
     if shutdown::stopping(state) || window.get_bulk_open() {
-        return;
-    }
-    if state.ops.in_flight() {
-        show_notice(
-            window,
-            i18n::tr(state.config.borrow().language, "bulk_busy"),
-        );
         return;
     }
     *state.bulk_rename.sources.borrow_mut() = sources;
@@ -292,10 +287,6 @@ fn submit(window: &MainWindow, state: &AppState) {
         return;
     }
     let lang = state.config.borrow().language;
-    if state.ops.in_flight() {
-        window.set_bulk_summary(i18n::tr(lang, "bulk_busy").into());
-        return;
-    }
     let Some(plan) = state
         .bulk_rename
         .plan
@@ -310,12 +301,24 @@ fn submit(window: &MainWindow, state: &AppState) {
         .iter()
         .flat_map(|entry| [entry.source.clone(), entry.target.clone()])
         .collect();
+    // Only an operation working on these items, their folders or what they
+    // hold makes the batch wait; a transfer elsewhere does not.
+    if state.ops.touches(&targets) {
+        window.set_bulk_summary(i18n::tr(lang, "op_paths_busy").into());
+        return;
+    }
+    let sources = plan
+        .entries
+        .iter()
+        .map(|entry| entry.source.clone())
+        .collect();
     let cancel = Arc::new(AtomicBool::new(false));
     let op_id = state.ops.register(OpHandle {
         cancel: Some(cancel.clone()),
-        pending_focus: None,
+        pending_focus: Vec::new(),
         thumbnail_invalidations: targets.clone(),
         targets,
+        sources,
         transient_cleanup: None,
         manual_insertion: None,
         completed_targets: Arc::default(),
@@ -505,6 +508,9 @@ pub(super) fn complete(
         },
         i18n::tr(lang, "bulk_title"),
         detail,
+        // A batch reports each item in its own review panel, which is where a
+        // name that could not be taken is settled.
+        String::new(),
     ));
     window.invoke_op_finished(op_id);
 }

@@ -34,7 +34,7 @@ jobs:
             build-essential pkg-config libfontconfig1-dev \
             curl ca-certificates git dpkg-dev
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # The distribution's rustc is far too old; rustup gives the pinned
       # toolchain from rust-toolchain.toml.
@@ -45,7 +45,7 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Build
-        run: cargo build --release --bin favnyr --locked
+        run: cargo build --release --bin favnyr --features xdg-portal-filechooser-backend --locked
 
       # Proof the container did its job. Measured, not assumed: a version above
       # 2.35 here means the binary escaped the container's glibc and would fail
@@ -68,23 +68,29 @@ jobs:
       # preserves Unix permissions, so extracting the archive already leaves
       # `favnyr` executable, no `chmod` step for whoever downloads it.
       #
-      # The icon and the desktop entry ride along in the same download. They are
-      # what a packager needs to integrate the binary with a desktop, and the
-      # Nix recipe installs both straight out of this archive rather than
-      # generating a launcher of its own. `Exec=favnyr` resolves through the
+      # The icon, desktop entry and portal declarations ride along in the
+      # download. Packagers and the Nix recipe use these shared files rather
+      # than generating their own declarations. `Exec=favnyr` resolves through the
       # PATH, which is correct once the binary is installed; extracting the
       # archive into a home folder is not that case, and needs either the binary
-      # on the PATH or the entry edited by hand.
+      # on the PATH or the entry edited by hand. The D-Bus service uses an
+      # absolute /usr/bin path, which packagers must adapt to their prefix.
       - name: Package
         run: |
           mkdir -p dist
           chmod +x target/release/favnyr
           cp crates/favnyr-gui/assets/favnyr.svg target/release/favnyr.svg
           cp packaging/favnyr.desktop target/release/favnyr.desktop
+          cp packaging/io.github.glitchawakened.Favnyr.metainfo.xml target/release/
+          cp packaging/portal/favnyr.portal target/release/favnyr.portal
+          cp packaging/portal/org.freedesktop.impl.portal.desktop.favnyr.service target/release/
+          cp packaging/portal/PORTAL.md target/release/PORTAL.md
           tar -czf dist/favnyr-linux-x86_64.tar.gz \
-            -C target/release favnyr favnyr.svg favnyr.desktop
+            -C target/release favnyr favnyr.svg favnyr.desktop \
+            io.github.glitchawakened.Favnyr.metainfo.xml \
+            favnyr.portal org.freedesktop.impl.portal.desktop.favnyr.service PORTAL.md
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: favnyr-linux-x86_64
           path: dist/favnyr-linux-x86_64.tar.gz
@@ -110,7 +116,7 @@ jobs:
           cargo deb -p favnyr-gui --no-build
           dpkg-deb -I target/debian/*.deb
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: favnyr-deb
           path: target/debian/*.deb
@@ -120,14 +126,14 @@ jobs:
     name: Windows binary
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: Swatinem/rust-cache@v2
 
       - name: Build
         run: cargo build --release --bin favnyr --locked
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: favnyr-windows-x86_64
           path: target/release/favnyr.exe
@@ -148,9 +154,9 @@ jobs:
     needs: [linux]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: favnyr-linux-x86_64
           path: artifacts
@@ -175,7 +181,7 @@ jobs:
             rpm -qpR target/generate-rpm/*.rpm
           '
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: favnyr-rpm
           path: target/generate-rpm/*.rpm
@@ -197,7 +203,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           path: artifacts
 
@@ -273,7 +279,7 @@ jobs:
     steps:
       # The same bytes the release carries, taken from the artifact the Linux
       # job produced rather than downloaded back from the release.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: favnyr-linux-x86_64
           path: dist

@@ -33,6 +33,31 @@ fn capture_freezes_selection_in_book_order_and_keeps_the_transported_active_tab(
 }
 
 #[test]
+fn dragging_an_unselected_tab_past_the_active_one_selects_nothing_more() {
+    let mut book = sample(2, 1);
+    let original = ids(&book);
+    book.reset_selection();
+    let batch = Batch::capture(&book, 0, None).unwrap();
+    assert!(batch.reorder(&mut book, &Destination::outside(2)).unwrap());
+    assert_eq!(ids(&book), [original[1], original[0]]);
+    // The active tab stays where the user left it, alone in the selection:
+    // the moved tab is not marked as a second selected tab.
+    assert_eq!(book.tabs[book.active].id, original[1]);
+    assert_eq!(book.selected_ids(), [original[1]]);
+}
+
+#[test]
+fn dragging_a_selection_keeps_it_selected_where_it_lands() {
+    let mut book = sample(4, 3);
+    let original = ids(&book);
+    book.select_ids(&[original[0], original[1]]);
+    let batch = Batch::capture(&book, 0, None).unwrap();
+    assert!(batch.reorder(&mut book, &Destination::outside(4)).unwrap());
+    assert_eq!(book.selected_ids(), [original[0], original[1]]);
+    assert_eq!(book.tabs[book.active].id, original[3]);
+}
+
+#[test]
 fn reordering_a_focused_group_keeps_its_outline_without_activating_a_member() {
     let mut book = sample(5, 4);
     let id = group(&mut book, &[0, 1], "Group 01", 2);
@@ -114,7 +139,9 @@ fn transfer_keeps_complete_groups_separate_and_preserves_tab_settings_and_histor
     source.tabs[2].history.push(PathBuf::from("folder02"));
     source.tabs[2].ext_filter = "png".into();
     let original = ids(&source);
-    source.select_ids(&original[1..4]);
+    // The complete group is selected as a group, which is what makes it
+    // travel as one rather than lose the tabs grabbed from it.
+    source.select_batch(&original[1..4], std::slice::from_ref(&full));
     let batch = Batch::capture(&source, 1, None).unwrap();
     let mut target = sample(3, 0);
     let existing = group(&mut target, &[0, 1], "Group 01", 1);
@@ -297,6 +324,45 @@ fn detachment_snapshot_keeps_native_paths_complete_groups_and_the_active_member(
 }
 
 #[test]
+fn the_last_tab_dragged_out_of_its_group_leaves_it_and_the_group_goes() {
+    let mut book = sample(4, 3);
+    let original = ids(&book);
+    let id = group(&mut book, &[1], "Group 01", 2);
+    book.reset_selection();
+    let batch = Batch::capture(&book, 1, None).unwrap();
+    assert!(!batch.contains_group(&book, &id));
+    assert!(batch.reorder(&mut book, &Destination::outside(4)).unwrap());
+    assert_eq!(
+        ids(&book),
+        [original[0], original[2], original[3], original[1]]
+    );
+    assert!(book.tabs.iter().all(|tab| tab.tab_group_id.is_none()));
+    assert!(book.groups.get(&id).is_none());
+
+    // Dropped back inside its own group, at either edge, it stays a member.
+    for gap in [0, 1] {
+        let mut book = sample(3, 2);
+        let id = group(&mut book, &[0], "Group 01", 2);
+        book.reset_selection();
+        let batch = Batch::capture(&book, 0, None).unwrap();
+        let inside = Destination {
+            gap,
+            group: Some(id.clone()),
+        };
+        assert!(!batch.reorder(&mut book, &inside).unwrap());
+        assert_eq!(book.tabs[0].tab_group_id.as_deref(), Some(id.as_str()));
+        assert!(book.groups.get(&id).is_some());
+    }
+
+    // Its header still carries the whole group.
+    let mut book = sample(4, 3);
+    let id = group(&mut book, &[1], "Group 01", 2);
+    let batch = Batch::capture(&book, usize::MAX, Some(&id)).unwrap();
+    assert!(batch.reorder(&mut book, &Destination::outside(4)).unwrap());
+    assert_eq!(book.tabs[3].tab_group_id.as_deref(), Some(id.as_str()));
+}
+
+#[test]
 fn legacy_protocol_is_allowed_only_when_no_group_metadata_would_be_lost() {
     let mut book = sample(3, 0);
     assert!(
@@ -305,8 +371,15 @@ fn legacy_protocol_is_allowed_only_when_no_group_metadata_would_be_lost() {
             .requires_batch_protocol(&book)
     );
     let id = group(&mut book, &[0], "Group 01", 0);
+    // A tab grabbed on its own leaves even the group it is the last of, so
+    // no group metadata travels with it.
     assert!(
-        Batch::single(&book, 0)
+        !Batch::single(&book, 0)
+            .unwrap()
+            .requires_batch_protocol(&book)
+    );
+    assert!(
+        Batch::capture(&book, 0, Some(&id))
             .unwrap()
             .requires_batch_protocol(&book)
     );

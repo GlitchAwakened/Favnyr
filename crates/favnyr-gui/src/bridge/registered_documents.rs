@@ -170,17 +170,7 @@ pub(super) fn install(window: &MainWindow, state: &AppState) {
                 }
                 let base = i18n::tr(st.config.borrow().language, "ctx_new_file");
                 let name =
-                    proposed_name(
-                        &base,
-                        &template.extension,
-                        |name| match std::fs::symlink_metadata(context.location.folder.join(name)) {
-                            Ok(_) => Some(false),
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                                Some(!st.ops.is_reserved(&context.location.folder.join(name)))
-                            }
-                            Err(_) => None,
-                        },
-                    );
+                    proposed_entry_name(&st, &context.location.folder, &base, &template.extension);
                 *draft.borrow_mut() = Some(Pending {
                     location: context.location,
                     template,
@@ -335,28 +325,6 @@ pub(super) fn install(window: &MainWindow, state: &AppState) {
     });
 }
 
-fn proposed_name(
-    base: &str,
-    extension: &str,
-    mut available: impl FnMut(&str) -> Option<bool>,
-) -> String {
-    let plain = format!("{base}{extension}");
-    if ops::check_file_name(&plain).is_err() || available(&plain) != Some(false) {
-        return plain;
-    }
-    // Keep probing bounded on unavailable folders. The normal live validation
-    // still rejects the final proposal if no available name can be found.
-    for index in 2..=1000 {
-        let candidate = format!("{base} ({index}){extension}");
-        match available(&candidate) {
-            Some(true) => return candidate,
-            Some(false) => {}
-            None => return plain,
-        }
-    }
-    plain
-}
-
 fn cancelled(error: &anyhow::Error) -> bool {
     use windows::Win32::Foundation::{E_ABORT, ERROR_CANCELLED};
     error
@@ -384,24 +352,6 @@ mod tests {
                 assert_eq!(documents_enabled(&config), master && enabled);
             }
         }
-    }
-
-    #[test]
-    fn a_proposed_document_name_avoids_collisions_without_repeated_failed_queries() {
-        let occupied = ["File01.bin", "File01 (2).bin"];
-        assert_eq!(
-            proposed_name("File01", ".bin", |name| Some(!occupied.contains(&name))),
-            "File01 (3).bin"
-        );
-        let mut queries = 0;
-        assert_eq!(
-            proposed_name("File01", ".bin", |_| {
-                queries += 1;
-                None
-            }),
-            "File01.bin"
-        );
-        assert_eq!(queries, 1);
     }
 
     #[test]

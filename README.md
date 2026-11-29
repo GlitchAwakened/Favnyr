@@ -1,6 +1,6 @@
 # Favnyr
 
-**Favnyr** : A portable file browser for Windows and Linux. Single executable, no installer, no administrator rights, no telemetry.
+**Favnyr** is a lightweight file browser for Windows and Linux. Available as a portable download or an installable Linux package. No telemetry.
 
 <p align="center">
 <img width="30%" alt="favnyr" src="https://github.com/user-attachments/assets/1132cb2d-c7c2-4554-8e2d-d285b07139bd" />
@@ -32,7 +32,15 @@ Its settings, favorites and workspaces are plain TOML files in the usual per-use
 
 Thumbnails live in a bounded memory cache for the length of the session. Nothing is written to a thumbnail database on disk.
 
-Favnyr runs with ordinary user permissions. It installs no service and no background process. It still obeys the permissions of the files you ask it to touch, obviously.
+Favnyr runs with ordinary user permissions. It runs no service and no
+background process. It still obeys the permissions of the files you ask it to
+touch, obviously.
+
+On Linux, Favnyr can also be set as your system file picker, which you turn on
+yourself. Only then, and only while an application is asking for a file
+dialog, does your session run a small Favnyr service, which exits on its own
+afterwards. See the [Linux file picker guide](packaging/portal/PORTAL.md).
+
 
 ## What it does
 
@@ -44,9 +52,9 @@ https://github.com/user-attachments/assets/933f0e71-474b-4be8-be59-248086202c47
 
 https://github.com/user-attachments/assets/8f466e2b-7c92-453f-9fac-69893a8b3903
 
-**Workspaces.** A workspace is a saved set of views and tabs. Keep one per project and restore the whole arrangement in one click, or assign it a number to load it with a keyboard shortcut. Settings provide separate save policies for the Workspaces panel and numbered shortcuts (CTRL+1, CTRl+2...). A workspace can have its own theme, independently of the global theme.
+**Workspaces.** A workspace is a saved set of views and tabs. Keep one per project and restore the whole arrangement in one click, assign it a numbered shortcut, or pin it to the left rail for quick launch. A workspace can have its own theme, independently of the global theme.
 
-**Favorites.** Shared across every workspace, so your usual places do not depend on which layout is open.
+**Favorites.** Shared across every workspace, so your usual places do not depend on which layout is open. Drop a tab, files and folders from a view, or a drive, shortcut or network folder from the side panel onto them to add it.
 
 **Terminal.** Open one in the current folder, from the right-click menu or the keyboard. **Settings > General > Terminal** chooses which one.
 
@@ -62,9 +70,14 @@ So if 7-Zip is installed (7zz, 7z or 7za), Favnyr compresses and extracts withou
 
 **Columns.** Show, hide, resize and reorder them per view.
 
-**List and grid.** The display menu selects the arrangement and whether to show icons or thumbnails. Each tab remembers its layout and grid size; Ctrl+wheel adjusts the size. The grid keeps selection, file drops, folder annotations and manual ordering. In manual order, drop before or after a tile to reposition the selection, including across rows. Drop in the centre of a folder to target that folder. Settings provide defaults for new tabs, text size and spacing on both grid axes.
+**Group by.** Split a view into collapsible sections by name, type, extension, size or date, in the list and in the grid. Right-click the column headers, then **Group by**.
+
+**List and grid.** The display menu selects the arrangement and whether to show icons or thumbnails. Each tab remembers its layout and grid size; Ctrl+wheel adjusts the size. 
+In manual order mode, drop before or after an item to reposition the selection. Manual order is turned on per folder from the columns menu.
 
 **Search.** Start typing to narrow a folder by name, or press Ctrl+F for the search bar, which can extend the search to subfolders.
+
+**Quick preview.** Press Space on a file, or right-click it and choose **Open preview**, to see it read-only in a tab of its own: images, PDF, texts etc (no video for now). Ctrl+wheel zooms a picture around the pointer, a double click switches between fitting and full size (full width for a PDF page), and dragging moves a zoomed picture.
 
 **Recursive folder size and date.** Off by default. Turn either on and choose a depth from 1 to 16: Favnyr then shows the real size and latest modification date of a folder's contents, computed in the background. Both metrics share a single directory walk, so enabling the two costs one pass, not two.
 
@@ -75,7 +88,7 @@ from the context menu, or use the Rename shortcut (F2 by default). Preview a
 common name, text replacement, prefixes and suffixes, numbering, letter case,
 or an optional extension change.
 
-**Properties.** A built-in panel for when no desktop file manager offers one: type, location, sizes and dates, Unix permissions and ownership, and MD5, SHA-1, SHA-256 and SHA-512 checksums computed on request. Every value is selectable.
+**Properties.** The desktop's own dialog on Windows, and on Linux when the file manager is known to show one (GNOME, KDE, Cinnamon, Xfce, LXQt). Otherwise a built-in panel: type, location, sizes and dates, Unix permissions and ownership, and MD5, SHA-1, SHA-256 and SHA-512 checksums computed on request. Every value is selectable.
 
 **Languages.** English, French, Spanish, German, Italian, Russian, Simplified Chinese, and Japanese.
 
@@ -86,6 +99,9 @@ or an optional extension change.
 Images are decoded in pure Rust :
 
 `.jpg`, `.jpeg`, `.png`, `.gif`, `.webp`, `.bmp`, `.tif`, `.tiff`, `.tga`, `.hdr`, `.ico`
+
+`.jxl` (JPEG XL) too, through the decoder of the JPEG XL project itself, the
+one Chrome and Firefox use.
 
 `.svg` is rendered by Slint's own vector engine.
 
@@ -103,6 +119,9 @@ Videos (`.mp4`, `.mkv`, `.mov`, `.avi`, `.webm`, `.wmv`, `.flv`, `.m4v`, `.mpg`,
 
 - **Windows** -> the shell's thumbnail providers, so nothing extra to install.
 - **Linux** -> `ffmpeg` for video, Poppler (`pdftoppm` or `pdftocairo`) for PDF. Both optional; without them Favnyr simply shows the file-type icon.
+
+`.heic`, `.heif` and `.avif` take those same two routes: the shell providers on
+Windows, and `ffmpeg` on Linux, where it also serves these three formats.
 
 ## Pro tips
 
@@ -137,25 +156,22 @@ A few things that are easy to miss.
 - **Drag modifiers.** Ctrl copies straight away, Shift moves straight away, and
   no modifier shows the Move/Copy menu.
 - **Drop files on an executable** to open them with that program.
-- **Double-click the gutter**, the narrow empty strip to the left of the
-  entries, to select everything (similar to CTRL+A).
+- **Drop files on a tab** to move, copy or link them into that tab's folder,
+  without switching to it.
+- **Paste text into a folder** to save it as a new text file.
+- **Double-click the gutter**, the narrow empty strip to the left of the entries, to select
+  everything and add an action when **double-clicking an empty area**. 
+  Each gesture can run another action, or be turned off, in Settings > Keyboard shortcuts.
 - **Double-click a separator** to even out the views it divides, and double-click
   it again to put the previous sizes back.
 - **Middle-click** is three gestures: held down in a view it scrolls from where
   it was pressed, on a sidebar entry or a favorite it opens in a new tab, and on
   a tab it closes it.
-- **Workspace shortcuts.** In the Workspaces panel (Ctrl+Q by default), each
-  saved workspace has a badge for assigning a slot from 1 to 9. The matching
-  shortcut (Ctrl+1 to Ctrl+9 by default) loads it directly. These shortcuts
-  can be rebound, including on keyboards where the digit row needs Shift.
-- **Unsaved workspace changes.** Settings → General → Workspaces has separate
-  three-choice policies for loading from the panel and from numbered shortcuts:
-  ask when changes are unsaved (the default), continue without saving, or save
-  the current workspace first. The panel policy also applies to
-  **Start new workspace**. In a confirmation, **Remember this choice** updates only the
-  policy for that action's source. Cancel leaves both the workspace and the
-  policy unchanged. If saving fails, the load or new workspace is stopped and
-  an error is shown.
+- **Workspace quick launch.** In the Workspaces panel (Ctrl+Q by default),
+  click a workspace's badge to choose a number from 1 to 9 and optionally
+  **Pin to sidebar**, then confirm with **Apply**. Pinned buttons appear
+  in numerical order in the left rail. The matching shortcut (Ctrl+1 to Ctrl+9 by default) 
+  also loads the workspace.
 
 ## Custom themes
 
@@ -164,7 +180,7 @@ exists, for instance `crates/favnyr-core/src/theme/builtins/atom.toml`, and edit
 
 Drop the file in Favnyr's themes directory, under any name you like:
 
-- **Linux** -> `~/.local/share/favnyr/themes` (or `XDG_DATA_HOME`)
+- **Linux** -> `~/.local/share/favnyr/themes`
 - **Windows** -> `%APPDATA%\favnyr\themes`
 
 A theme declares **both appearances**, `light` and `dark`.
@@ -261,6 +277,11 @@ nix profile install 'github:GlitchAwakened/Favnyr?dir=packaging/nix'
       modules = [
         ({ pkgs, ... }: {
           environment.systemPackages = [
+            favnyr.packages.${pkgs.system}.default
+          ];
+          # Only needed for the optional file picker: this is what puts a
+          # portal backend where the desktop portal looks for one.
+          xdg.portal.extraPortals = [
             favnyr.packages.${pkgs.system}.default
           ];
         })

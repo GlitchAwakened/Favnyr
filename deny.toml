@@ -44,12 +44,12 @@ ignore = [
     # vulnerability, and no safe upgrade available → ignored.
     "RUSTSEC-2026-0192",
     # `quick-xml` 0.39 (RUSTSEC-2026-0194 / -0195): two DoS issues parsing
-    # untrusted XML. NOT APPLICABLE here — quick-xml is only reached via
-    # `wayland-scanner`, a proc-macro that reads the Wayland protocol files
-    # shipped with the crate **at compile time**. No user file ever reaches
-    # this parser at runtime. Upgrade impossible without a major winit/Slint
-    # bump (version locked by the parent) → ignored, revisit once Slint
-    # migrates.
+    # untrusted XML, fixed in 0.41. `wayland-scanner` 0.31.11 already uses
+    # 0.41. The 0.39 copy remains only through `zbus_xml` 5.1.1, reached by
+    # the Linux accessibility bridge (atspi-common → accesskit_unix →
+    # accesskit_winit → Slint's winit backend), which pins 0.39 with no
+    # compatible release. It parses D-Bus interface descriptions, not files
+    # the user opens. Remove both IDs once that chain moves to 0.41.
     "RUSTSEC-2026-0194",
     "RUSTSEC-2026-0195",
     # Temporary exceptions for crates merged into zbus 6: zvariant (wire
@@ -70,6 +70,12 @@ ignore = [
     # including future vulnerabilities in this crate, remain checked.
     # Remove once the upstream Slint/spin_on migration drops pin-utils.
     { id = "RUSTSEC-2026-0441", reason = "Unmaintained build-time transitive of pinned Slint via spin_on 0.1.1; awaiting upstream migration." },
+    # `chrono` is unmaintained, with no safe upgrade. Favnyr never depends on
+    # it directly: it arrives through Slint (i-slint-core) and the `trash`
+    # crate. Only this maintenance advisory is excepted; any vulnerability
+    # advisory on chrono remains checked. Remove once both upstreams move to
+    # another date library.
+    { id = "RUSTSEC-2026-0543", reason = "Unmaintained transitive of Slint (i-slint-core) and trash; no safe upgrade, awaiting upstream migration." },
 ]
 
 [licenses]

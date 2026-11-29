@@ -132,9 +132,37 @@ pub fn apply_strings(window: &MainWindow, lang: Lang) {
     apply_catalog(window, catalog(lang));
 }
 
+#[cfg(all(target_os = "linux", feature = "xdg-portal-filechooser-backend"))]
+pub(crate) fn apply_picker_strings(window: &crate::FileChooserWindow, lang: Lang) {
+    apply_global(window.global::<Strings>(), catalog(lang));
+}
+
 fn apply_catalog(window: &MainWindow, c: &HashMap<String, String>) {
-    let strings = window.global::<Strings>();
+    apply_global(window.global::<Strings>(), c);
+}
+
+pub(crate) fn apply_floating_strings(window: &crate::FloatingPreviewWindow, lang: Lang) {
+    apply_global(window.global::<Strings>(), catalog(lang));
+}
+
+/// Share the catalog application while keeping each window's globals separate.
+fn apply_global(strings: Strings<'_>, c: &HashMap<String, String>) {
     let g = |k: &str| -> slint::SharedString { c.get(k).map(|s| s.as_str()).unwrap_or(k).into() };
+    strings.set_portal_title(g("portal_title"));
+    strings.set_portal_label(g("portal_label"));
+    strings.set_portal_hint_prefix(g("portal_hint_prefix"));
+    strings.set_portal_hint(g("portal_hint"));
+    strings.set_portal_ready(g("portal_ready"));
+    strings.set_portal_enabled(g("portal_enabled"));
+    strings.set_portal_missing(g("portal_missing"));
+    strings.set_portal_external(g("portal_external"));
+    strings.set_portal_unsupported(g("portal_unsupported"));
+    strings.set_portal_failed(g("portal_failed"));
+    strings.set_picker_favorites_empty(g("picker_favorites_empty"));
+    strings.set_picker_search(g("picker_search"));
+    strings.set_picker_loading(g("picker_loading"));
+    strings.set_picker_multiple(g("picker_multiple"));
+    strings.set_picker_replace(g("picker_replace"));
     strings.set_archive_compress_to(g("archive_compress_to"));
     strings.set_archive_name(g("archive_name"));
     strings.set_archive_format(g("archive_format"));
@@ -148,6 +176,14 @@ fn apply_catalog(window: &MainWindow, c: &HashMap<String, String>) {
     strings.set_archive_password_hint(g("archive_password_hint"));
     strings.set_archive_password_toggle(g("archive_password_toggle"));
     strings.set_archive_tar_hint(g("archive_tar_hint"));
+    strings.set_archive_advanced(g("archive_advanced"));
+    strings.set_archive_keep_links(g("archive_keep_links"));
+    strings.set_archive_keep_links_hint(g("archive_keep_links_hint"));
+    strings.set_archive_shared(g("archive_shared"));
+    strings.set_archive_volumes(g("archive_volumes"));
+    strings.set_archive_volume_none(g("archive_volume_none"));
+    strings.set_unit_mb(g("unit_mb"));
+    strings.set_unit_gb(g("unit_gb"));
     strings.set_archive_create(g("archive_create"));
     strings.set_archive_extract(g("archive_extract"));
     strings.set_archive_managed(g("archive_managed"));
@@ -156,6 +192,9 @@ fn apply_catalog(window: &MainWindow, c: &HashMap<String, String>) {
     strings.set_settings_language(g("settings_language"));
     strings.set_settings_theme(g("settings_theme"));
     strings.set_settings_terminal(g("settings_terminal"));
+    strings.set_settings_terminal_add(g("settings_terminal_add"));
+    strings.set_settings_terminal_remove(g("settings_terminal_remove"));
+    strings.set_settings_terminal_default_hint(g("settings_terminal_default_hint"));
     strings.set_settings_appearance(g("settings_appearance"));
     strings.set_theme_folder(g("theme_folder"));
     strings.set_theme_reload(g("theme_reload"));
@@ -223,6 +262,9 @@ fn apply_catalog(window: &MainWindow, c: &HashMap<String, String>) {
     strings.set_sort_descending(g("sort_descending"));
     strings.set_show_hidden_tooltip(g("show_hidden_tooltip"));
     strings.set_manual_order_label(g("manual_order_label"));
+    strings.set_manual_leave_title(g("manual_leave_title"));
+    strings.set_manual_leave_body(g("manual_leave_body"));
+    strings.set_manual_leave_confirm(g("manual_leave_confirm"));
     strings.set_manual_order_hint(g("manual_order_hint"));
     strings.set_manual_order_drag(g("manual_order_drag"));
     strings.set_group_section(g("group_section"));
@@ -230,6 +272,13 @@ fn apply_catalog(window: &MainWindow, c: &HashMap<String, String>) {
     strings.set_group_colored_folders_first(g("group_colored_folders_first"));
     strings.set_group_files_first(g("group_files_first"));
     strings.set_group_mixed(g("group_mixed"));
+    strings.set_group_by_label(g("group_by_label"));
+    strings.set_group_by_none(g("group_by_none"));
+    strings.set_group_by_kind(g("group_by_kind"));
+    strings.set_group_single_open(g("group_single_open"));
+    strings.set_group_folders_apart(g("group_folders_apart"));
+    strings.set_sections_collapse_all(g("sections_collapse_all"));
+    strings.set_sections_expand_all(g("sections_expand_all"));
     strings.set_tab_new_tooltip(g("tab_new_tooltip"));
     strings.set_tab_scroll_left(g("tab_scroll_left"));
     strings.set_tab_scroll_right(g("tab_scroll_right"));
@@ -252,10 +301,14 @@ fn apply_catalog(window: &MainWindow, c: &HashMap<String, String>) {
     strings.set_settings_grid_name_tooltip_hint(g("settings_grid_name_tooltip_hint"));
     strings.set_settings_search_path_tooltip_label(g("settings_search_path_tooltip_label"));
     strings.set_settings_search_path_tooltip_hint(g("settings_search_path_tooltip_hint"));
+    strings.set_settings_double_click_title(g("settings_double_click_title"));
+    strings.set_settings_double_click_empty_label(g("settings_double_click_empty_label"));
+    strings.set_settings_double_click_empty_hint(g("settings_double_click_empty_hint"));
+    strings.set_settings_double_click_gutter_label(g("settings_double_click_gutter_label"));
+    strings.set_settings_double_click_gutter_hint(g("settings_double_click_gutter_hint"));
     strings.set_settings_clock_label(g("settings_clock_label"));
     strings.set_settings_clock_local(g("settings_clock_local"));
     strings.set_settings_ws_panel_hint(g("settings_ws_panel_hint"));
-    strings.set_settings_ws_shortcut_hint(g("settings_ws_shortcut_hint"));
     strings.set_settings_compact_preview_label(g("settings_compact_preview_label"));
     strings.set_settings_thumbnail_zoom_label(g("settings_thumbnail_zoom_label"));
     strings.set_settings_thumbnail_zoom_hint(g("settings_thumbnail_zoom_hint"));
@@ -269,6 +322,9 @@ fn apply_catalog(window: &MainWindow, c: &HashMap<String, String>) {
     strings.set_annotations_cleanup_empty(g("annotations_cleanup_empty"));
     strings.set_tab_unavailable(g("tab_unavailable"));
     strings.set_tab_unavailable_hint(g("tab_unavailable_hint"));
+    strings.set_uri_foreign_title(g("uri_foreign_title"));
+    strings.set_uri_foreign_hint(g("uri_foreign_hint"));
+    strings.set_uri_foreign_open(g("uri_foreign_open"));
     strings.set_tab_group_closed_title(g("tab_group_closed_title"));
     strings.set_tab_group_closed_hint(g("tab_group_closed_hint"));
     strings.set_tab_group_open_title(g("tab_group_open_title"));
@@ -293,13 +349,32 @@ fn apply_catalog(window: &MainWindow, c: &HashMap<String, String>) {
     strings.set_equalize_restore(g("equalize_restore"));
     strings.set_ctx_open(g("ctx_open"));
     strings.set_ctx_open_new_tab(g("ctx_open_new_tab"));
+    strings.set_ctx_open_new_tabs(g("ctx_open_new_tabs"));
     strings.set_ctx_open_new_pane(g("ctx_open_new_pane"));
+    strings.set_ctx_open_preview(g("ctx_open_preview"));
+    strings.set_preview_here(g("preview_here"));
+    strings.set_preview_workspace(g("preview_workspace"));
+    strings.set_preview_show_in_folder(g("preview_show_in_folder"));
+    strings.set_preview_loading(g("preview_loading"));
+    strings.set_preview_prev_page(g("preview_prev_page"));
+    strings.set_preview_next_page(g("preview_next_page"));
+    strings.set_preview_percent_sign(g("preview_percent_sign"));
+    strings.set_preview_wrap(g("preview_wrap"));
+    strings.set_preview_find_hint(g("preview_find_hint"));
+    strings.set_preview_find_prev(g("preview_find_prev"));
+    strings.set_preview_find_next(g("preview_find_next"));
+    strings.set_preview_prev_file(g("preview_prev_file"));
+    strings.set_preview_next_file(g("preview_next_file"));
+    strings.set_preview_none_title(g("preview_none_title"));
+    strings.set_preview_none_hint(g("preview_none_hint"));
+    strings.set_preview_detach(g("preview_detach"));
     strings.set_ctx_open_with(g("ctx_open_with"));
     strings.set_ctx_open_parent(g("ctx_open_parent"));
     strings.set_ctx_open_admin(g("ctx_open_admin"));
     strings.set_ctx_new(g("ctx_new"));
     strings.set_ctx_new_folder(g("ctx_new_folder"));
     strings.set_ctx_new_file(g("ctx_new_file"));
+    strings.set_paste_text_title(g("paste_text_title"));
     strings.set_ctx_new_registered(g("ctx_new_registered"));
     strings.set_ctx_new_shortcut(g("ctx_new_shortcut"));
     strings.set_create_shortcut_target(g("create_shortcut_target"));
@@ -358,15 +433,27 @@ fn apply_catalog(window: &MainWindow, c: &HashMap<String, String>) {
     strings.set_settings_tooltip(g("settings_tooltip"));
     strings.set_settings_title(g("settings_title"));
     strings.set_settings_tab_general(g("settings_tab_general"));
+    strings.set_settings_window_title(g("settings_window_title"));
+    strings.set_settings_restore_position(g("settings_restore_position"));
+    strings.set_settings_restore_position_hint(g("settings_restore_position_hint"));
+    strings.set_settings_restore_screen(g("settings_restore_screen"));
+    strings.set_settings_restore_screen_hint(g("settings_restore_screen_hint"));
     strings.set_settings_tab_defaults_title(g("settings_tab_defaults_title"));
     strings.set_settings_tab_defaults_hint(g("settings_tab_defaults_hint"));
     strings.set_settings_new_workspace_title(g("settings_new_workspace_title"));
     strings.set_settings_new_workspace_hint(g("settings_new_workspace_hint"));
     strings.set_settings_group_dates(g("settings_group_dates"));
     strings.set_settings_group_tooltips(g("settings_group_tooltips"));
+    strings.set_settings_group_views(g("settings_group_views"));
+    strings.set_settings_reorder_manual_label(g("settings_reorder_manual_label"));
+    strings.set_settings_reorder_manual_hint(g("settings_reorder_manual_hint"));
     strings.set_settings_group_workspaces(g("settings_group_workspaces"));
     strings.set_settings_folder_depth_hint(g("settings_folder_depth_hint"));
     strings.set_settings_tab_storage(g("settings_tab_storage"));
+    strings.set_settings_tab_about(g("settings_tab_about"));
+    strings.set_about_updates(g("about_updates"));
+    strings.set_about_issues(g("about_issues"));
+    strings.set_about_slint(g("about_slint"));
     strings.set_prop_title(g("prop_title"));
     strings.set_prop_tab_general(g("prop_tab_general"));
     strings.set_prop_tab_permissions(g("prop_tab_permissions"));
@@ -421,14 +508,16 @@ fn apply_catalog(window: &MainWindow, c: &HashMap<String, String>) {
     strings.set_rename_force_replace(g("rename_force_replace"));
     strings.set_rename_select_name(g("rename_select_name"));
     strings.set_btn_cancel(g("btn_cancel"));
-    strings.set_paste_conflict_title(g("paste_conflict_title"));
-    strings.set_paste_conflict_hint(g("paste_conflict_hint"));
     strings.set_paste_conflict_taken(g("paste_conflict_taken"));
     strings.set_paste_conflict_skip(g("paste_conflict_skip"));
     strings.set_paste_conflict_confirm(g("paste_conflict_confirm"));
     strings.set_paste_conflict_replace(g("paste_conflict_replace"));
-    strings.set_paste_conflict_replace_all(g("paste_conflict_replace_all"));
-    strings.set_paste_conflict_skip_all(g("paste_conflict_skip_all"));
+    strings.set_paste_conflict_merge(g("paste_conflict_merge"));
+    strings.set_paste_conflict_keep_both(g("paste_conflict_keep_both"));
+    strings.set_paste_conflict_merge_hint(g("paste_conflict_merge_hint"));
+    strings.set_paste_conflict_merge_no_trash(g("paste_conflict_merge_no_trash"));
+    strings.set_paste_conflict_replace_hint(g("paste_conflict_replace_hint"));
+    strings.set_paste_conflict_no_trash(g("paste_conflict_no_trash"));
     strings.set_drag_open_with(g("drag_open_with"));
     strings.set_ws_tooltip(g("ws_tooltip"));
     strings.set_ws_title(g("ws_title"));
@@ -452,6 +541,7 @@ fn apply_catalog(window: &MainWindow, c: &HashMap<String, String>) {
     strings.set_ws_toast_renamed(g("ws_toast_renamed"));
     strings.set_ws_toast_deleted(g("ws_toast_deleted"));
     strings.set_ws_notice_saved(g("ws_notice_saved"));
+    strings.set_ws_notice_loaded(g("ws_notice_loaded"));
     strings.set_ws_notice_save_failed(g("ws_notice_save_failed"));
     strings.set_ws_dirty_title(g("ws_dirty_title"));
     strings.set_ws_dirty_body(g("ws_dirty_body"));
@@ -467,7 +557,12 @@ fn apply_catalog(window: &MainWindow, c: &HashMap<String, String>) {
     strings.set_ws_panel_remember(g("ws_panel_remember"));
     strings.set_ws_dirty_tooltip(g("ws_dirty_tooltip"));
     strings.set_ws_slot_assign(g("ws_slot_assign"));
-    strings.set_ws_slot_none(g("ws_slot_none"));
+    strings.set_ws_quicklaunch_pin(g("ws_quicklaunch_pin"));
+    strings.set_ws_quicklaunch_pinned(g("ws_quicklaunch_pinned"));
+    strings.set_ws_quicklaunch_requires_number(g("ws_quicklaunch_requires_number"));
+    strings.set_ws_quicklaunch_off(g("ws_quicklaunch_off"));
+    strings.set_ws_quicklaunch_apply(g("ws_quicklaunch_apply"));
+    strings.set_ws_quicklaunch_failed(g("ws_quicklaunch_failed"));
     strings.set_ws_theme_assign(g("ws_theme_assign"));
     strings.set_ws_theme_none(g("ws_theme_none"));
     strings.set_ws_toast_slot_moved(g("ws_toast_slot_moved"));
@@ -488,6 +583,11 @@ fn apply_catalog(window: &MainWindow, c: &HashMap<String, String>) {
     strings.set_sidebar_root(g("sidebar_root"));
     strings.set_sidebar_empty_trash(g("sidebar_empty_trash"));
     strings.set_sidebar_empty_trash_confirm(g("sidebar_empty_trash_confirm"));
+    strings.set_sidebar_hide_entry(g("sidebar_hide_entry"));
+    strings.set_sidebar_hidden_entries(g("sidebar_hidden_entries"));
+    strings.set_sidebar_show_all(g("sidebar_show_all"));
+    strings.set_sidebar_no_hidden(g("sidebar_no_hidden"));
+    strings.set_sidebar_hidden_absent(g("sidebar_hidden_absent"));
     strings.set_exit_title(g("exit_title"));
     strings.set_exit_body(g("exit_body"));
     strings.set_exit_stay(g("exit_stay"));
@@ -543,6 +643,7 @@ fn apply_catalog(window: &MainWindow, c: &HashMap<String, String>) {
     strings.set_ow_display_other_apps(g("ow_display_other_apps"));
     strings.set_ow_run_as_admin(g("ow_run_as_admin"));
     strings.set_ow_default_ext_hint(g("ow_default_ext_hint"));
+    strings.set_ow_default_no_ext(g("ow_default_no_ext"));
     strings.set_ow_show_in_section(g("ow_show_in_section"));
     strings.set_settings_shellext_empty(g("settings_shellext_empty"));
     strings.set_ow_ctx_menu(g("ow_ctx_menu"));
@@ -568,8 +669,6 @@ fn apply_catalog(window: &MainWindow, c: &HashMap<String, String>) {
     strings.set_ow_empty(g("ow_empty"));
     strings.set_ow_search_placeholder(g("ow_search_placeholder"));
     strings.set_ow_no_results(g("ow_no_results"));
-    strings.set_ow_promote(g("ow_promote"));
-    strings.set_ow_promote_add(g("ow_promote_add"));
 }
 
 /// Language picker labels: **native names** (each language in its own
@@ -606,6 +705,16 @@ pub fn op_more_text(lang: Lang, count: usize) -> String {
     match count {
         1 => tr(lang, "op_more_singular"),
         n => tr(lang, "op_more_plural").replace("{n}", &n.to_string()),
+    }
+}
+
+/// Line count of a text preview, shown in its footer. `truncated` says the
+/// preview stops before the end of the file, whose length is then unknown.
+pub fn preview_lines_text(lang: Lang, lines: usize, truncated: bool) -> String {
+    match lines {
+        n if truncated => tr(lang, "preview_lines_first").replace("{n}", &n.to_string()),
+        1 => tr(lang, "preview_lines_singular"),
+        n => tr(lang, "preview_lines_plural").replace("{n}", &n.to_string()),
     }
 }
 
@@ -1006,7 +1115,7 @@ mod tests {
                 "bulk_unchanged",
                 "bulk_restored",
                 "bulk_recovery",
-                "bulk_busy",
+                "op_paths_busy",
                 "bulk_cancelled",
                 "bulk_done",
             ] {
@@ -1036,11 +1145,76 @@ mod tests {
                 "settings_grid_name_tooltip_hint",
                 "settings_search_path_tooltip_label",
                 "settings_search_path_tooltip_hint",
+                "settings_double_click_title",
+                "settings_double_click_empty_label",
+                "settings_double_click_empty_hint",
+                "settings_double_click_gutter_label",
+                "settings_double_click_gutter_hint",
+                "paste_text_title",
+                "paste_text_name",
+                "settings_group_views",
+                "settings_reorder_manual_label",
+                "settings_reorder_manual_hint",
+                "manual_leave_title",
+                "manual_leave_body",
+                "manual_leave_confirm",
+                "ctx_open_preview",
+                "preview_here",
+                "preview_workspace",
+                "preview_show_in_folder",
+                "preview_loading",
+                "preview_unsupported",
+                "preview_missing",
+                "preview_failed",
+                "preview_lines_singular",
+                "preview_lines_plural",
+                "preview_lines_first",
+                "preview_empty",
+                "preview_needs_tool",
+                "preview_online_only",
+                "preview_prev_page",
+                "preview_next_page",
+                "preview_duration",
+                "preview_percent_sign",
+                "preview_wrap",
+                "preview_find_hint",
+                "preview_find_prev",
+                "preview_find_next",
+                "preview_prev_file",
+                "preview_next_file",
+                "preview_none_title",
+                "preview_none_hint",
+                "preview_detach",
+                "preview_already_open",
+                "preview_detach_failed",
+                "paste_conflict_exists",
+                "paste_conflict_paste_as",
+                "paste_conflict_merge",
+                "paste_conflict_keep_both",
+                "paste_conflict_merge_hint",
+                "paste_conflict_merge_no_trash",
+                "paste_conflict_replace_hint",
+                "paste_conflict_no_trash",
+                "paste_conflict_apply_one",
+                "paste_conflict_apply_many",
+                "ow_default_no_ext",
                 "cloud_content_remote_tip",
                 "settings_ws_panel_label",
                 "settings_ws_panel_hint",
                 "settings_ws_shortcut_label",
                 "settings_ws_shortcut_hint",
+                "settings_ws_shortcut_hint_no_keys",
+                "ws_slot_assign",
+                "ws_slot_tooltip",
+                "ws_quicklaunch_pin",
+                "ws_quicklaunch_pinned",
+                "ws_quicklaunch_requires_number",
+                "ws_quicklaunch_off",
+                "ws_quicklaunch_apply",
+                "ws_quicklaunch_failed",
+                "ws_quicklaunch_changed",
+                "ws_quicklaunch_unpin_previous",
+                "ws_quicklaunch_load_failed",
                 "settings_ws_shortcut_preview",
                 "ws_shortcut_ask",
                 "ws_shortcut_discard",
@@ -1066,6 +1240,16 @@ mod tests {
                 "new_documents_changed",
                 "tab_group_delete",
                 "tab_group_delete_confirm",
+                "settings_tab_about",
+                "about_updates",
+                "about_issues",
+                "about_slint",
+                "archive_advanced",
+                "archive_keep_links",
+                "archive_keep_links_hint",
+                "archive_shared",
+                "archive_volumes",
+                "archive_volume_none",
             ] {
                 assert!(
                     table
@@ -1076,6 +1260,13 @@ mod tests {
                 );
             }
             let feedback = table["thumbnail_zoom_feedback"].as_str().unwrap();
+            assert!(table["ws_slot_tooltip"].as_str().unwrap().contains("{key}"));
+            assert!(
+                table["settings_ws_shortcut_hint"]
+                    .as_str()
+                    .unwrap()
+                    .contains("{shortcuts}")
+            );
             assert!(feedback.contains("{level}") && feedback.contains("{max}"));
         }
     }
@@ -1106,6 +1297,7 @@ mod tests {
                 "shortcut_action.cursor-right",
                 "shortcut_action.extend-left",
                 "shortcut_action.extend-right",
+                "shortcut_action.workspace-preview",
             ] {
                 assert!(
                     catalog.get(key).is_some_and(|text| !text.trim().is_empty()),
@@ -1190,6 +1382,24 @@ mod tests {
     fn every_language_loads_and_has_app_title() {
         for &lang in Lang::all() {
             assert_eq!(tr(lang, "app_title"), "Favnyr", "{lang:?}");
+        }
+    }
+
+    /// The card of a long operation names the item it is handling. Without the
+    /// placeholder a translation would silently drop it, leaving the reader
+    /// with a transfer whose identity is unknown.
+    #[test]
+    fn every_operation_title_names_the_item_it_handles() {
+        for &lang in Lang::all().iter().chain(std::iter::once(&Lang::En)) {
+            for key in [
+                "op_copying",
+                "op_moving",
+                "op_deleting",
+                "op_deleting_permanently",
+            ] {
+                let text = tr(lang, key);
+                assert!(text.contains("{name}"), "{lang:?}/{key}: {text}");
+            }
         }
     }
 

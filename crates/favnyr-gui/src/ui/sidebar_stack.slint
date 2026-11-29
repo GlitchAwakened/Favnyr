@@ -1,0 +1,122 @@
+import { Theme } from "theme.slint";
+
+export struct SectionBox { top: length, height: length }
+
+// Stable section layout and drag feedback. Each owner supplies its own actions.
+export component SidebarStack inherits Rectangle {
+    in property <bool> enabled: true;
+    in property <[SectionBox]> sections;
+    in property <[int]> sidebar-section-order;
+    in-out property <bool> sidebar-section-drag-active;
+    in-out property <int> sidebar-section-drag-source: -1;
+    in-out property <int> sidebar-section-drag-target: -1;
+    in-out property <length> sidebar-section-drag-preview-y;
+    in-out property <length> sidebar-section-drag-last-x;
+    in-out property <length> sidebar-section-drag-last-y;
+    callback sidebar-section-reordered(int, int);
+    callback started();
+    changed sidebar-section-order => { root.cancel-sidebar-section-drag(); }
+    changed sections => { root.refresh-sidebar-section-drag-geometry(); }
+    // Rank in the global preference. The fallback preserves the historical
+    // order during the very first milliseconds, before the bridge's push.
+    public pure function sidebar-section-rank(section: int) -> int {
+        if (root.sidebar-section-order.length == 4) {
+            if (root.sidebar-section-order[0] == section) { return 0; }
+            if (root.sidebar-section-order[1] == section) { return 1; }
+            if (root.sidebar-section-order[2] == section) { return 2; }
+            if (root.sidebar-section-order[3] == section) { return 3; }
+        }
+        return section;
+    }
+    public pure function sidebar-section-top(section: int) -> length {
+        root.sections[section].top
+    }
+    public pure function sidebar-section-bottom(section: int) -> length {
+        root.sections[section].top + root.sections[section].height
+    }
+    public pure function sidebar-section-header-middle(section: int) -> length {
+        // All headers are exactly 30px. An expanded section's content
+        // must never enlarge its reordering toggle zone.
+        return root.sidebar-section-top(section) + 15px;
+    }
+    // Final index after removal then insertion. Only the centers of the three
+    // (remaining) HEADERS matter: identical behavior whether the section is collapsed or very tall.
+    public pure function sidebar-section-target-at(source: int, local-y: length) -> int {
+        return (source != 0 && local-y > root.sidebar-section-header-middle(0) ? 1 : 0)
+            + (source != 1 && local-y > root.sidebar-section-header-middle(1) ? 1 : 0)
+            + (source != 2 && local-y > root.sidebar-section-header-middle(2) ? 1 : 0)
+            + (source != 3 && local-y > root.sidebar-section-header-middle(3) ? 1 : 0);
+    }
+    public pure function sidebar-section-remaining-rank(section: int, source: int) -> int {
+        return root.sidebar-section-rank(section)
+            - (root.sidebar-section-rank(section) > root.sidebar-section-rank(source) ? 1 : 0);
+    }
+    public pure function sidebar-section-at-remaining-rank(rank: int, source: int) -> int {
+        if (source != 0 && root.sidebar-section-remaining-rank(0, source) == rank) { return 0; }
+        if (source != 1 && root.sidebar-section-remaining-rank(1, source) == rank) { return 1; }
+        if (source != 2 && root.sidebar-section-remaining-rank(2, source) == rank) { return 2; }
+        return 3;
+    }
+    public function update-sidebar-section-drag(section: int, abs-x: length, abs-y: length) {
+        if (!root.sidebar-section-drag-active || section != root.sidebar-section-drag-source) { return; }
+        root.sidebar-section-drag-last-x = abs-x;
+        root.sidebar-section-drag-last-y = abs-y;
+        let local-y: length = abs-y - root.absolute-position.y;
+        if (abs-x < root.absolute-position.x
+                || abs-x > root.absolute-position.x + root.width
+                || local-y < 0px || local-y > root.height) {
+            root.sidebar-section-drag-target = -1;
+            return;
+        }
+        root.sidebar-section-drag-target = root.sidebar-section-target-at(section, local-y);
+        if (root.sidebar-section-drag-target < 3) {
+            root.sidebar-section-drag-preview-y = root.sidebar-section-top(
+                root.sidebar-section-at-remaining-rank(root.sidebar-section-drag-target, section));
+        } else {
+            root.sidebar-section-drag-preview-y = root.sidebar-section-bottom(
+                root.sidebar-section-at-remaining-rank(2, section));
+        }
+    }
+    public function refresh-sidebar-section-drag-geometry() {
+        if (root.sidebar-section-drag-active) {
+            root.update-sidebar-section-drag(root.sidebar-section-drag-source,
+                root.sidebar-section-drag-last-x, root.sidebar-section-drag-last-y);
+        }
+    }
+    public function start-sidebar-section-drag(section: int, abs-x: length, abs-y: length) {
+        if (section < 0 || section > 3 || !root.enabled) { return; }
+        root.started();
+        root.sidebar-section-drag-active = true;
+        root.sidebar-section-drag-source = section;
+        root.sidebar-section-drag-target = root.sidebar-section-rank(section);
+        root.update-sidebar-section-drag(section, abs-x, abs-y);
+    }
+    public function drop-sidebar-section-drag(section: int, abs-x: length, abs-y: length) {
+        root.update-sidebar-section-drag(section, abs-x, abs-y);
+        let target: int = root.sidebar-section-drag-target;
+        let source-rank: int = root.sidebar-section-rank(section);
+        root.cancel-sidebar-section-drag();
+        if (target >= 0 && target != source-rank) {
+            root.sidebar-section-reordered(section, target);
+        }
+    }
+    public function cancel-sidebar-section-drag() {
+        root.sidebar-section-drag-active = false;
+        root.sidebar-section-drag-source = -1;
+        root.sidebar-section-drag-target = -1;
+    }
+    @children
+    // Destination indicator in the SAME local frame as
+    // the sections. `-1px` centers its 2px on the separator.
+    if root.sidebar-section-drag-active
+            && root.sidebar-section-drag-target >= 0
+            && root.sidebar-section-drag-target
+                != root.sidebar-section-rank(root.sidebar-section-drag-source) : Rectangle {
+        x: 6px;
+        y: root.sidebar-section-drag-preview-y - 1px;
+        width: root.width - 12px;
+        height: 2px;
+        border-radius: 1px;
+        background: Theme.accent-background;
+    }
+}

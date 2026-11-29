@@ -4,6 +4,7 @@
 //! the logic shared between the Slint GUI and any future utilities
 //! (tests, benchmarks) lives here.
 
+pub mod address;
 pub mod annotations;
 pub mod bulk_rename;
 pub mod checksum;
@@ -12,7 +13,9 @@ pub mod config;
 pub mod eject;
 pub mod error;
 pub mod favorites;
+pub mod file_uri;
 pub mod folder_state;
+pub mod foldertree;
 pub mod fs;
 pub mod i18n;
 pub mod layout;
@@ -20,11 +23,13 @@ pub mod logging;
 pub mod mount;
 pub mod openers;
 pub mod paths;
+pub mod picker_state;
 pub mod places;
 pub mod process_lock;
 pub mod properties;
 pub mod reorder;
 pub mod shortcuts;
+pub mod sidebar_hidden;
 pub mod tab_groups;
 pub mod theme;
 pub mod thumbnail;

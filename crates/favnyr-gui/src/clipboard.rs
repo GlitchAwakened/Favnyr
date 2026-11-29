@@ -33,28 +33,7 @@ pub fn read_files() -> Option<(Vec<PathBuf>, bool /*cut*/)> {
 #[cfg(any(target_os = "linux", test))]
 mod uri_list {
     use crate::file_uri::decode_local_uri as decode_file_uri;
-
-    fn hex(byte: u8) -> char {
-        match byte {
-            0..=9 => (b'0' + byte) as char,
-            _ => (b'A' + byte - 10) as char,
-        }
-    }
-
-    pub fn encode_file_uri(path: &[u8]) -> String {
-        let mut uri = String::with_capacity(path.len() + 7);
-        uri.push_str("file://");
-        for &byte in path {
-            if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'_' | b'~') {
-                uri.push(byte as char);
-            } else {
-                uri.push('%');
-                uri.push(hex(byte >> 4));
-                uri.push(hex(byte & 0x0f));
-            }
-        }
-        uri
-    }
+    pub use crate::file_uri::encode_file_uri;
 
     pub fn parse_uri_list(data: &[u8]) -> Vec<Vec<u8>> {
         data.split(|&byte| byte == b'\n')

@@ -2,7 +2,7 @@
 Type=Application
 Name=Favnyr
 GenericName=File Manager
-Comment=A modern and lightweight file manager
+Comment=Modern and lightweight file manager
 Exec=favnyr %F
 Icon=favnyr
 Terminal=false

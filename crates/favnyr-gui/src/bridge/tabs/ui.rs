@@ -71,16 +71,23 @@ pub(in crate::bridge) fn install(window: &MainWindow, state: &AppState) {
         let Some(window) = weak.upgrade() else {
             return 0;
         };
-        let count = {
+        let targets = {
             let mut panels = st.panels.borrow_mut();
             let Some(source) = panels.get_mut(panel as usize) else {
                 return 0;
             };
             source.tabs.select_context(index as usize)
         };
+        let count = targets.len() as i32;
         super::groups::publish(&window, &st, panel as usize);
-        super::groups::prepare(&window, &st, &groups, panel as usize, None);
-        count as i32
+        super::groups::prepare(
+            &window,
+            &st,
+            &groups,
+            panel as usize,
+            super::groups::MenuTarget::Tabs(targets),
+        );
+        count
     });
 
     let st = state.clone();

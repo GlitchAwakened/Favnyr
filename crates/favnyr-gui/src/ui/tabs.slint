@@ -2,8 +2,9 @@
 // tab bar.
 
 import { TabInfo } from "types.slint";
-import { Dismiss, Tip } from "globals.slint";
+import { Dismiss, NavKeys, Tip } from "globals.slint";
 import { Theme, Tokens } from "theme.slint";
+import { Strings } from "strings.slint";
 
 // Mini chevron scroll button for the tab bar. Same idiom as the "+"
 // button (24x26, no border, hover = alternate-background), greyed out at the
@@ -46,6 +47,91 @@ export component TabScrollButton inherits Rectangle {
             } else if (Tip.text == root.tooltip-text) {
                 Tip.text = "";
             }
+        }
+    }
+}
+
+// A short strip keeps its new-tab button next to the final displayed entry.
+// Overflow is decided from tab geometry, independently of the scrollable tail.
+export component TabStripActions inherits Rectangle {
+    in property <[TabInfo]> tabs;
+    in property <length> available-width;
+    in property <bool> can-scroll-left;
+    in property <bool> can-scroll-right;
+    in property <bool> overlay-open;
+    out property <length> tabs-extent: root.tabs.length > 0
+        ? root.tabs[root.tabs.length - 1].offset + root.tabs[root.tabs.length - 1].width : 0px;
+    out property <bool> overflowing: root.tabs-extent + 32px > root.available-width + 0.5px;
+    out property <length> viewport-width: max(0px, root.available-width - root.width);
+    callback new-tab();
+    callback scroll(bool);
+    callback wheel(bool);
+    callback background-clicked();
+
+    x: min(root.tabs-extent, max(0px, root.available-width - self.width));
+    y: 0px;
+    width: root.overflowing ? 94px : 32px;
+    height: 26px;
+    // Overflowing, the controls hide the tabs scrolling beneath them. Short,
+    // the strip sits past the last tab with nothing beneath it to hide, and
+    // painting it would cover the insertion line of a tab dragged to the last
+    // position: that line falls in the margin left of the button.
+    background: root.overflowing
+        ? @linear-gradient(90deg, Theme.toolbar.with-alpha(0.0) 0%, Theme.toolbar 10%, Theme.toolbar 100%)
+        : transparent;
+
+    // The fixed controls must not forward clicks to tabs passing underneath.
+    TouchArea {
+        clicked => { root.background-clicked(); }
+        scroll-event(ev) => {
+            if root.overlay-open { return accept; }
+            if ev.delta-y < 0 || ev.delta-x < 0 { root.wheel(true); return accept; }
+            if ev.delta-y > 0 || ev.delta-x > 0 { root.wheel(false); return accept; }
+            reject
+        }
+    }
+    Rectangle {
+        x: root.overflowing ? 10px : 4px; y: 0px;
+        width: 28px; height: 26px;
+        border-radius: 5px;
+        background: new-touch.has-hover ? Theme.alternate-background : transparent;
+        accessible-role: button;
+        // Read once: the bubble is set and cleared by comparing what it
+        // holds, so the label it is given has to be the very same text.
+        property <string> hint: NavKeys.hint(Strings.tab-new-tooltip, NavKeys.new-tab);
+        accessible-label: self.hint;
+        accessible-action-default => { root.new-tab(); }
+        Image {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            source: @image-url("../../assets/icons/plus.svg");
+            width: 13px; height: 13px; colorize: Theme.foreground;
+        }
+        new-touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.new-tab(); }
+            changed has-hover => {
+                if self.has-hover && Strings.tab-new-tooltip != "" {
+                    Tip.text = parent.hint;
+                    Tip.x = self.absolute-position.x;
+                    Tip.y = self.absolute-position.y + self.height + 4px;
+                } else if Tip.text == parent.hint { Tip.text = ""; }
+            }
+        }
+    }
+    if root.overflowing: HorizontalLayout {
+        x: 42px; y: 0px; width: 50px; height: 26px; spacing: 2px;
+        TabScrollButton {
+            icon: @image-url("../../assets/icons/chevron-left.svg");
+            tooltip-text: Strings.tab-scroll-left;
+            enabled: root.can-scroll-left;
+            clicked => { root.scroll(false); }
+        }
+        TabScrollButton {
+            icon: @image-url("../../assets/icons/chevron-right.svg");
+            tooltip-text: Strings.tab-scroll-right;
+            enabled: root.can-scroll-right;
+            clicked => { root.scroll(true); }
         }
     }
 }
@@ -136,6 +222,12 @@ export component TabItem inherits Rectangle {
     property <color> tone: root.folder-slot > 0 ? Tokens.folder-color(root.folder-slot) : Theme.accent-background;
     in property <bool> active: false;
     in property <bool> selection-marked: false;
+    // Files dragged from a view will land in this tab's folder on release.
+    // It outranks every other state: the pointer is held by the drag, so the
+    // tab cannot show hover, and this is what the release is about to do.
+    in property <bool> drop-target: false;
+    // Previews a file read-only rather than listing a folder.
+    in property <bool> preview-mark: false;
     in property <string> tip-path;
     in property <bool> vertical: false;
     in property <length> cross-len: 120px;
@@ -146,12 +238,14 @@ export component TabItem inherits Rectangle {
     width: root.vertical ? root.cross-len : root.tab-width;
     border-radius: 5px;
     opacity: gesture.dragging ? 0.5 : 1;
-    background: root.active ? root.tone.with-alpha(0.22)
+    background: root.drop-target ? Theme.accent-background.with-alpha(0.28)
+        : root.active ? root.tone.with-alpha(0.22)
         : root.selection-marked ? Theme.accent-background.with-alpha(0.14)
         : root.folder-slot > 0 ? root.tone.with-alpha(gesture.hovered ? 0.14 : 0.07)
         : gesture.hovered ? Theme.foreground.with-alpha(0.06) : transparent;
     border-width: 1px;
-    border-color: root.active ? root.tone.with-alpha(0.55)
+    border-color: root.drop-target ? Theme.accent-background
+        : root.active ? root.tone.with-alpha(0.55)
         : root.selection-marked ? Theme.accent-background.with-alpha(0.75)
         : root.folder-slot > 0 ? root.tone.with-alpha(gesture.hovered ? 0.40 : 0.25)
         : Theme.foreground.with-alpha(gesture.hovered ? 0.30 : 0.18);
@@ -195,6 +289,19 @@ export component TabItem inherits Rectangle {
         padding-left: 10px;
         padding-right: 4px;
         spacing: 6px;
+        // A preview tab shows a file, not a folder: the mark says so before
+        // the title. Its room is counted in the bridge's width estimate.
+        if root.preview-mark : Rectangle {
+            width: 12px;
+            Image {
+                x: 0px;
+                y: (parent.height - self.height) / 2;
+                width: 12px;
+                height: 12px;
+                source: @image-url("../../assets/icons/eye.svg");
+                colorize: root.folder-slot > 0 ? root.tone : Theme.foreground.with-alpha(0.7);
+            }
+        }
         Text {
             text: root.title;
             font-size: 11px;
@@ -253,6 +360,9 @@ export component TabBarEntry inherits Rectangle {
     in property <int> active-index;
     in property <bool> show-tooltip;
     in property <bool> tab-drag-active;
+    // Logical index of the tab a file drop targets, -1 for none. Set by the
+    // window when its target changes, never per pointer move.
+    in property <int> drop-index: -1;
     callback clicked(int, int);
     callback closed(int);
     callback context(int, length, length);
@@ -302,6 +412,8 @@ export component TabBarEntry inherits Rectangle {
         tip-path: root.show-tooltip ? root.entry.path : "";
         active: root.entry.index == root.active-index;
         selection-marked: root.entry.selection-marked;
+        drop-target: root.entry.index == root.drop-index;
+        preview-mark: root.entry.preview;
         tab-drag-active: root.tab-drag-active;
         clicked(m) => { root.clicked(root.entry.index, m); }
         close-clicked => { root.closed(root.entry.index); }
@@ -456,6 +568,11 @@ export component VTabBar inherits Rectangle {
     // Current scroll (content-y ≤ 0) — read by the PanelComponent to
     // convert the drag cursor to a content-relative position (PLAIN read).
     out property <length> vp-y: flick.content-y;
+    // Visible height of the tab list, below the fixed "+" header: a file
+    // dragged past it is over no tab, even where one is scrolled out of view.
+    out property <length> viewport-height: flick.height;
+    // Tab accepted as the target of a file drop, highlighted until release.
+    in property <int> drop-index: -1;
     callback group-toggle(string);
     callback group-clicked(string, int);
     callback group-context(string, length, length);
@@ -567,6 +684,7 @@ export component VTabBar inherits Rectangle {
                         active-index: root.active-tab-idx;
                         show-tooltip: root.show-tooltip;
                         tab-drag-active: root.tab-drag-active;
+                        drop-index: root.drop-index;
                         clicked(i, m) => { root.tab-clicked(i, m); }
                         closed(i) => { root.tab-closed(i); }
                         context(i, x, y) => { root.tab-context(i, x, y); }
@@ -577,7 +695,7 @@ export component VTabBar inherits Rectangle {
                         group-context(id, x, y) => { root.group-context(id, x, y); }
                     }
                     // Bottom clearance: the last tab (and its close button) escapes
-                    // the fade (vertical equivalent of the `tab-cluster-w` spacer).
+                    // the fade.
                     Rectangle { height: 8px; }
                 }
                 // Drop preview line — HORIZONTAL between two tabs, as an

@@ -1,0 +1,873 @@
+import { FavoriteNameDialog, FavoriteSaveDialog, FavoriteContainerDialog } from "favorite_dialogs.slint";
+import { PanScroll } from "pan_scroll.slint";
+import { DragFeedback } from "drag_feedback.slint";
+import { ModalBackdrop } from "controls.slint";
+import { Palette } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, ScrollView } from "widgets.slint";
+import { ScrollHandle } from "widgets/scroll.slint";
+import { Strings } from "strings.slint";
+import { Theme, Tokens } from "theme.slint";
+import { SidebarPlace, ItemGrid, Crumb, ColumnInfo, FavNode } from "types.slint";
+import { SidebarStack } from "sidebar_stack.slint";
+import { FavPanel } from "favorites.slint";
+import { MenuItem } from "menus.slint";
+import { Sidebar } from "sidebar.slint";
+import { TooltipOverlay } from "controls.slint";
+import { FileColumns } from "file_columns.slint";
+import { FileViewport } from "file_viewport.slint";
+import { PathBar, PathEditMenu, PathSuggestions } from "path_bar.slint";
+import { ViewNavigation, ViewDisplayMenu } from "view_controls.slint";
+import { FileItemView } from "file_list.slint";
+import { Dismiss, Flyout, Tip } from "globals.slint";
+
+export struct ChooserRow {
+    full-path: string, size: string, modified: string, created: string, age: string, age-bucket: int, ext: string, path: string,
+    index: int, name: string, name-base: string, name-ext: string,
+    directory: bool, selected: bool, kind: int, hidden: bool,
+    symlink: bool, share: bool, thumbnail: image, rendered: bool,
+    visual-y: float, visual-h: float,
+}
+export struct ChooserChoice { label: string, options: [string], selected: int }
+
+// This window has no explorer callbacks or workspace persistence.
+export component FileChooserWindow inherits Window {
+    in property <[ColumnInfo]> column-infos;
+    in property <[ColumnInfo]> all-columns;
+    callback column-toggled(string);
+    property <bool> columns-menu;
+    property <length> columns-menu-x;
+    property <length> columns-menu-y;
+    in property <string> sort-column: "name";
+    in property <bool> sort-asc: true;
+    callback sort-clicked(string);
+    callback column-resized(string, float);
+    callback column-moved(string, float);
+    public function set-column-width(id: string, width: float) { headers.set-col-width(id, width * 1px); }
+    in property <bool> can-back;
+    in property <bool> can-forward;
+    in property <bool> can-parent;
+    callback back();
+    callback forward();
+    in-out property <bool> grid-mode;
+    in-out property <bool> previews;
+    in-out property <int> zoom: 2;
+    in property <int> text-size: 13;
+    in property <bool> text-size-override;
+    in property <int> item-spacing;
+    in property <bool> compact-icon-rows: true;
+    callback layout-items();
+    changed previews => { root.layout-items(); }
+    changed zoom => { root.layout-items(); }
+    changed item-spacing => { root.layout-items(); }
+    pure callback grid-layout(length, int, length, length) -> ItemGrid;
+    pure callback grid-cursor(ItemGrid, int, int, int) -> int;
+    property <ItemGrid> lattice: root.grid-mode
+        ? root.grid-layout(files.width - 16px, root.zoom, root.text-size * 1px, root.item-spacing * 1px)
+        : { columns: 1, cell-width: 0px, cell-height: 0px, gap: 0px, left: 0px, top: 0px };
+    out property <int> columns: root.grid-mode ? max(1, root.lattice.columns) : 1;
+    property <length> band-height: max(1px, root.lattice.cell-height + root.lattice.gap);
+    in property <int> first-visible;
+    in property <int> visible-count;
+    in property <float> list-extent;
+    in property <[ChooserRow]> rendered-rows;
+    callback viewport-changed(float, float, bool, ItemGrid);
+    property <bool> display-open;
+    property <length> display-x;
+    property <length> display-y;
+    in property <bool> sidebar-visible;
+    in-out property <float> sidebar-width: 210;
+    in property <[int]> sidebar-order: [0, 1, 2, 3];
+    property <bool> section-drag;
+    in property <[SidebarPlace]> sidebar-drives;
+    in property <[SidebarPlace]> sidebar-shortcuts;
+    in property <[SidebarPlace]> sidebar-network;
+    in property <[bool]> sidebar-collapsed: [false, false, false, false];
+    in property <[FavNode]> favorites;
+    in property <bool> favorites-expanded;
+    in-out property <bool> favorite-drag;
+    in-out property <int> favorite-drop-index: -1;
+    in-out property <int> favorite-drop-zone;
+    callback section-toggled(int);
+    callback section-reordered(int, int);
+    callback favorite-activated(string);
+    callback favorite-save(string, string, string, string);
+    callback favorite-new-container(string, string);
+    pure callback valid-favorite-name(string) -> bool;
+    pure callback favorite-alias(string) -> string;
+    in property <[string]> favorite-container-labels;
+    in property <[string]> favorite-container-ids;
+    in-out property <int> favorite-container-index;
+    in property <bool> favorite-destination-pending;
+    callback favorite-dialog-closed();
+    property <bool> favorite-new-container-open;
+    property <bool> favorite-name-focus;
+    property <bool> favorite-new-container-focus;
+    property <string> favorite-new-container-name;
+    property <int> favorite-new-container-parent;
+    callback bookmark-add(string, string);
+    property <bool> bookmark-drag;
+    property <length> bookmark-x;
+    property <length> bookmark-y;
+    property <string> bookmark-path;
+    callback favorite-unfold(string);
+    property <string> bookmark-collapsed-group: picker-favorites.hover-collapsed-container;
+    changed bookmark-collapsed-group => { bookmark-unfold.restart(); }
+    bookmark-unfold := Timer {
+        interval: 650ms;
+        running: root.bookmark-drag && root.bookmark-collapsed-group != "";
+        triggered => { root.favorite-unfold(root.bookmark-collapsed-group); }
+    }
+    Timer {
+        interval: 650ms;
+        running: root.bookmark-drag && picker-favorites.hover-collapsed-section;
+        triggered => { root.favorite-unfold(""); }
+    }
+    function move-bookmark(x: length, y: length) {
+        root.bookmark-x = x; root.bookmark-y = y;
+    }
+    function finish-bookmark(path: string, x: length, y: length) {
+        root.move-bookmark(x, y);
+        if root.bookmark-drag && picker-favorites.hover-panel && path != "" {
+            root.bookmark-add(path, picker-favorites.hover-container);
+        }
+        root.bookmark-drag = false;
+    }
+    pure callback item-at(float, float, bool, ItemGrid) -> int;
+    property <int> hovered-item: -1;
+    function scroll-view(dx: length, dy: length) {
+        files.content-x = clamp(files.content-x + dx, min(0px, files.width - files.content-width), 0px);
+        files.scroll-by(dy);
+    }
+    public function zoom-items(delta: int) {
+        let current = root.grid-mode ? root.zoom : root.previews ? max(1, root.zoom) : 0;
+        root.zoom = clamp(current + delta, 0, 8);
+        if !root.grid-mode { root.previews = root.zoom > 0; }
+    }
+    callback favorite-delete(string);
+    callback favorites-expand(bool);
+    callback favorite-drag-move(int, float, float);
+    callback favorite-drag-drop(int, float, float, bool);
+    property <bool> place-menu;
+    property <bool> favorite-menu;
+    property <bool> favorite-confirm-delete;
+    property <bool> favorite-is-container;
+    property <length> favorite-menu-x;
+    property <length> favorite-menu-y;
+    property <string> favorite-id;
+    property <string> favorite-parent;
+    property <string> favorite-path;
+    property <string> favorite-name;
+    property <bool> favorite-editor;
+    property <int> dismiss-watch: Dismiss.serial;
+    changed dismiss-watch => { root.close-menus(); }
+    changed favorite-editor => { if !root.favorite-editor { root.favorite-dialog-closed(); } }
+    public function close-menus() {
+        root.place-menu = false; root.favorite-menu = false;
+        root.address-menu = false; root.display-open = false; root.columns-menu = false;
+    }
+    public function navigation-started() {
+        root.close-menus(); address.cancel-address-edit();
+        root.bookmark-drag = false; root.hovered-item = -1; pan.active = false;
+    }
+    public function edit-favorite(id: string, parent-id: string, path: string, name: string) {
+        root.close-menus();
+        root.favorite-id = id; root.favorite-parent = parent-id;
+        root.favorite-path = path; root.favorite-name = name == "" && path != "" ? root.favorite-alias(path) : name;
+        root.favorite-container-index = 0; root.favorite-name-focus = true;
+        root.favorite-editor = true;
+    }
+    function place-context(path: string, x: length, y: length) {
+        if path == "" || root.busy { return; }
+        root.close-menus();
+        root.favorite-path = path; root.favorite-menu-x = x; root.favorite-menu-y = y;
+        root.place-menu = true;
+    }
+    callback sidebar-toggle(int, string, string);
+    in property <[ChooserChoice]> choices;
+    callback choice-selected(int, int);
+    in property <bool> save-mode;
+    in property <string> batch-hint;
+    in-out property <string> save-name;
+    in property <bool> confirm-replace;
+    callback save-name-edited(string);
+    callback replace-confirmed();
+    in property <string> caption;
+    in property <string> accept-label;
+    in property <[ChooserRow]> rows;
+    in property <[string]> filters;
+    in-out property <int> filter-index;
+    in-out property <string> folder;
+    in property <string> bookmark-folder;
+    in property <[Crumb]> crumbs;
+    property <bool> address-menu;
+    property <length> address-menu-x;
+    property <length> address-menu-y;
+    property <int> address-copy;
+    property <int> address-paste;
+    /// The text being edited in the address bar, which the offers below are
+    /// grafted onto.
+    in-out property <string> address-text;
+    // Folders offered while a path is typed in the address bar. Filled by the
+    // dialog's own side, which reads the folder the text names.
+    in-out property <[string]> address-suggestions: [];
+    in-out property <string> address-ghost;
+    in-out property <bool> address-can-complete;
+    in-out property <int> address-suggestion-index: -1;
+    in-out property <int> address-caret-serial: 0;
+    property <int> address-chosen-serial: 0;
+    property <length> address-suggestions-x;
+    property <length> address-suggestions-y;
+    property <length> address-suggestions-width;
+    /// The text changed under the keyboard.
+    callback address-typed(string);
+    /// Write as much of the name as the offers agree on.
+    callback address-complete();
+    /// Offer the folders inside the one the line names (Ctrl+L).
+    callback address-browse();
+    /// Nothing is being spelled out any more.
+    callback address-suggestions-dismissed();
+    /// An offer came under the pointer, or left it. The keyboard reaching an
+    /// offer reports it the same way.
+    callback address-hovered(string, bool);
+    /// A folder read for those offers has come back.
+    callback address-completion-drain();
+    in-out property <string> query;
+    in-out property <bool> hidden;
+    in property <bool> busy;
+    in property <bool> can-accept;
+    in property <bool> multiple;
+    in property <string> notice;
+    in property <int> cursor: -1;
+    out property <bool> system-dark: Palette.background.to-hsv().value < 0.5;
+    callback system-theme-changed();
+    changed system-dark => { root.system-theme-changed(); }
+    callback navigate(string);
+    callback parent-folder();
+    callback reload();
+    callback refilter();
+    callback select(int, bool, bool);
+    callback select-all();
+    callback activate(int);
+    callback accept-selection();
+    callback cancelled();
+    title: root.caption;
+    icon: @image-url("../../assets/favnyr.svg");
+    background: Theme.background;
+    preferred-width: 1040px; preferred-height: 720px;
+    min-width: 480px; min-height: max(360px, content.min-height);
+    default-font-size: 13px;
+    public function apply-appearance(light: bool, automatic: bool) {
+        Palette.color-scheme = automatic ? ColorScheme.unknown : light ? ColorScheme.light : ColorScheme.dark;
+    }
+    changed cursor => { root.reveal-cursor(); }
+    changed band-height => { root.sync-viewport(); root.reveal-cursor(); }
+    public function reveal-cursor() {
+        if root.cursor >= 0 {
+            files.reveal(root.grid-mode ? floor(root.cursor / root.columns) * root.band-height + root.lattice.top
+                : root.rows[root.cursor].visual-y * 1px,
+                root.grid-mode ? root.band-height : root.rows[root.cursor].visual-h * 1px);
+        }
+    }
+    public function reset-list() { files.reset(); root.sync-viewport(); }
+    public function sync-viewport() {
+        files.scroll-by(0px);
+        root.viewport-changed(max(0px, -files.content-y) / 1px, files.height / 1px,
+            root.grid-mode, root.lattice);
+        if pointer.has-hover && !pointer.pressed && !pan.active && !root.busy {
+            root.hovered-item = pointer.item();
+        }
+    }
+    changed grid-mode => { files.content-x = 0px; root.sync-viewport(); root.reveal-cursor(); }
+    changed lattice => { root.sync-viewport(); root.reveal-cursor(); }
+    property <length> viewport-height: files.height;
+    changed viewport-height => { root.sync-viewport(); }
+    public function focus-list() { list-focus.focus(); }
+    forward-focus: keys;
+    keys := FocusScope {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        forward-focus: list-focus;
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                if root.bookmark-drag { root.bookmark-drag = false; return accept; }
+                if root.favorite-new-container-open { root.favorite-new-container-open = false; return accept; }
+                if root.favorite-drag { root.favorite-drag = false; root.favorite-drop-index = -1; return accept; }
+                if root.section-drag { root.section-drag = false; return accept; }
+                if root.columns-menu { root.columns-menu = false; return accept; }
+                if root.favorite-editor { root.favorite-editor = false; } else if root.place-menu || root.favorite-menu { root.close-menus(); } else if root.address-menu { root.address-menu = false; } else if root.display-open { root.display-open = false; } else { root.cancelled(); }
+                return accept;
+            }
+            if root.favorite-editor { return reject; }
+            if event.modifiers.alt && event.text == Key.LeftArrow { if !root.busy { root.back(); } return accept; }
+            if event.modifiers.alt && event.text == Key.RightArrow { if !root.busy { root.forward(); } return accept; }
+            if event.modifiers.alt && event.text == Key.UpArrow { if !root.busy { root.parent-folder(); } return accept; }
+            if event.modifiers.control && (event.text == "l" || event.text == "L") { address.browse-address(); return accept; }
+            if event.modifiers.control && (event.text == "f" || event.text == "F") { search.focus(); search.select-all(); return accept; }
+            if event.text == Key.F5 { root.reload(); return accept; }
+            reject
+        }
+        // Below the content, so an outside click reaches its actual target.
+        TouchArea {
+            pointer-event(event) => { if event.kind == PointerEventKind.down { root.close-menus(); } }
+        }
+        content := HorizontalLayout {
+            x: 0px; y: 0px; width: parent.width; height: parent.height;
+            padding: 14px; spacing: 10px;
+            Rectangle {
+                visible: root.sidebar-visible;
+                width: root.sidebar-visible ? max(130px, min(root.sidebar-width * 1px, root.width * 0.30)) : 0px;
+                background: Theme.toolbar;
+                side-stack := SidebarStack {
+                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                    enabled: !root.busy;
+                    sidebar-section-order: root.sidebar-order;
+                    sidebar-section-drag-active <=> root.section-drag;
+                    sections: [
+                        {top: picker-drives.y, height: picker-drives.height},
+                        {top: picker-shortcuts.y, height: picker-shortcuts.height},
+                        {top: picker-favorites.y, height: picker-favorites.height},
+                        {top: picker-network.y, height: picker-network.height},
+                    ];
+                    started => { root.close-menus(); }
+                    sidebar-section-reordered(section, index) => { root.section-reordered(section, index); }
+                    GridLayout {
+                        x: 0px; y: 0px; width: parent.width; height: parent.height; spacing: 0px;
+                        picker-drives := Sidebar {
+                            row: side-stack.sidebar-section-rank(0); col: 0;
+                            section-code: 0; title: Strings.sidebar-drives;
+                            places: root.sidebar-drives; panel-width: self.width;
+                            item-draggable: !root.busy;
+                            item-drag-active: root.bookmark-drag;
+                            place-drag-started(x, y) => { root.close-menus(); root.bookmark-drag = true; root.move-bookmark(x, y); }
+                            place-drag-moved(x, y) => { root.move-bookmark(x, y); }
+                            place-drag-dropped(path, kind, x, y) => { root.finish-bookmark(path, x, y); }
+                            tree: true; current-path: root.folder;
+                            collapsed: root.sidebar-collapsed[0];
+                            reorder-drag-active: side-stack.sidebar-section-drag-active;
+                            reorder-drag-source: side-stack.sidebar-section-drag-source;
+                            section-toggled => { root.section-toggled(0); }
+                            section-drag-started(section, x, y) => { side-stack.start-sidebar-section-drag(section, x, y); }
+                            section-drag-moved(section, x, y) => { side-stack.update-sidebar-section-drag(section, x, y); }
+                            section-drag-dropped(section, x, y) => { side-stack.drop-sidebar-section-drag(section, x, y); }
+                            place-clicked(path, kind) => { if !root.busy { root.navigate(path); } }
+                            place-toggle(base, path) => { root.sidebar-toggle(0, base, path); }
+                            place-right-clicked(path, kind, removable, hotplug, device, place, x, y) => { root.place-context(path, x, y); }
+                        }
+                        picker-shortcuts := Sidebar {
+                            row: side-stack.sidebar-section-rank(1); col: 0;
+                            section-code: 1; title: Strings.sidebar-shortcuts;
+                            places: root.sidebar-shortcuts; panel-width: self.width;
+                            item-draggable: !root.busy;
+                            item-drag-active: root.bookmark-drag;
+                            place-drag-started(x, y) => { root.close-menus(); root.bookmark-drag = true; root.move-bookmark(x, y); }
+                            place-drag-moved(x, y) => { root.move-bookmark(x, y); }
+                            place-drag-dropped(path, kind, x, y) => { root.finish-bookmark(path, x, y); }
+                            tree: true; current-path: root.folder;
+                            collapsed: root.sidebar-collapsed[1];
+                            reorder-drag-active: side-stack.sidebar-section-drag-active;
+                            reorder-drag-source: side-stack.sidebar-section-drag-source;
+                            section-toggled => { root.section-toggled(1); }
+                            section-drag-started(section, x, y) => { side-stack.start-sidebar-section-drag(section, x, y); }
+                            section-drag-moved(section, x, y) => { side-stack.update-sidebar-section-drag(section, x, y); }
+                            section-drag-dropped(section, x, y) => { side-stack.drop-sidebar-section-drag(section, x, y); }
+                            place-clicked(path, kind) => { if !root.busy { root.navigate(path); } }
+                            place-toggle(base, path) => { root.sidebar-toggle(1, base, path); }
+                            place-right-clicked(path, kind, removable, hotplug, device, place, x, y) => { root.place-context(path, x, y); }
+                        }
+                        picker-favorites := FavPanel {
+                            row: side-stack.sidebar-section-rank(2); col: 0;
+                            shown: root.sidebar-visible;
+                            empty-hint: Strings.picker-favorites-empty;
+                            nodes: root.favorites; can-collapse: root.favorites-expanded;
+                            section-collapsed: root.sidebar-collapsed[2];
+                            vertical-stretch: 1;
+                            max-height: self.section-collapsed ? 30px : max(162px, 41px + root.favorites.length * 31px);
+                            bookmark-drag-active: root.bookmark-drag;
+                            bookmark-drag-abs-x: root.bookmark-x;
+                            bookmark-drag-abs-y: root.bookmark-y;
+                            location-drag-active: root.bookmark-drag;
+                            drag-active: root.favorite-drag;
+                            drag-target-index: root.favorite-drop-index;
+                            drag-zone: root.favorite-drop-zone;
+                            reorder-drag-active: side-stack.sidebar-section-drag-active;
+                            reorder-drag-source: side-stack.sidebar-section-drag-source;
+                            toggle-section => { root.section-toggled(2); }
+                            section-drag-started(section, x, y) => { side-stack.start-sidebar-section-drag(section, x, y); }
+                            section-drag-moved(section, x, y) => { side-stack.update-sidebar-section-drag(section, x, y); }
+                            section-drag-dropped(section, x, y) => { side-stack.drop-sidebar-section-drag(section, x, y); }
+                            row-activate(id) => { if !root.busy { root.favorite-activated(id); } }
+                            empty-left-pressed => { root.close-menus(); }
+                            row-context(id, is-container, is-dir, is-file, slot, label, x, y) => {
+                                root.close-menus(); root.favorite-id = id; root.favorite-name = label;
+                                root.favorite-is-container = is-container; root.favorite-confirm-delete = false;
+                                root.favorite-menu-x = x; root.favorite-menu-y = y; root.favorite-menu = true;
+                            }
+                            row-drag-move(index, x, y, top) => { root.favorite-drag-move(index, y / 1px, top / 1px); }
+                            row-drag-drop(index, x, y, top, inside) => { root.favorite-drag-drop(index, y / 1px, top / 1px, inside); }
+                            new-container => { root.edit-favorite("", "", "", ""); }
+                            collapse-all => { root.favorites-expand(false); }
+                            expand-all => { root.favorites-expand(true); }
+                        }
+                        picker-network := Sidebar {
+                            row: side-stack.sidebar-section-rank(3); col: 0;
+                            section-code: 3; title: Strings.sidebar-network;
+                            places: root.sidebar-network; panel-width: self.width;
+                            item-draggable: !root.busy;
+                            item-drag-active: root.bookmark-drag;
+                            place-drag-started(x, y) => { root.close-menus(); root.bookmark-drag = true; root.move-bookmark(x, y); }
+                            place-drag-moved(x, y) => { root.move-bookmark(x, y); }
+                            place-drag-dropped(path, kind, x, y) => { root.finish-bookmark(path, x, y); }
+                            tree: true; current-path: root.folder;
+                            collapsed: root.sidebar-collapsed[3];
+                            reorder-drag-active: side-stack.sidebar-section-drag-active;
+                            reorder-drag-source: side-stack.sidebar-section-drag-source;
+                            section-toggled => { root.section-toggled(3); }
+                            section-drag-started(section, x, y) => { side-stack.start-sidebar-section-drag(section, x, y); }
+                            section-drag-moved(section, x, y) => { side-stack.update-sidebar-section-drag(section, x, y); }
+                            section-drag-dropped(section, x, y) => { side-stack.drop-sidebar-section-drag(section, x, y); }
+                            place-clicked(path, kind) => { if !root.busy { root.navigate(path); } }
+                            place-toggle(base, path) => { root.sidebar-toggle(3, base, path); }
+                            place-right-clicked(path, kind, removable, hotplug, device, place, x, y) => { root.place-context(path, x, y); }
+                        }
+                        Rectangle { row: 4; col: 0; vertical-stretch: 0.0001; }
+                    }
+                }
+            }
+            if root.sidebar-visible: Rectangle {
+                width: 4px;
+                property <length> start-x;
+                property <float> start-width;
+                background: grip.has-hover || grip.pressed ? Theme.accent-background : transparent;
+                grip := TouchArea {
+                    mouse-cursor: ew-resize;
+                    pointer-event(event) => {
+                        if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                            parent.start-x = self.absolute-position.x + self.mouse-x;
+                            parent.start-width = root.sidebar-width;
+                        }
+                    }
+                    moved => { if self.pressed {
+                        root.sidebar-width = clamp(parent.start-width + (self.absolute-position.x + self.mouse-x - parent.start-x) / 1px, 170, 400);
+                    } }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 10px;
+                horizontal-stretch: 1;
+                Rectangle {
+                    property <bool> wrap: self.width < 420px;
+                    height: self.wrap ? 72px : 36px;
+                    ViewNavigation {
+                        x: 0px; y: 4px; width: 212px;
+                        navigation-enabled: !root.busy;
+                        listing-enabled: !root.busy;
+                        can-back: root.can-back; can-forward: root.can-forward; can-parent: root.can-parent;
+                        grid: root.grid-mode; hidden: root.hidden; shortcut-hints: false;
+                        back => { root.back(); }
+                        forward => { root.forward(); }
+                        parent-folder => { root.parent-folder(); }
+                        refresh => { root.reload(); }
+                        toggle-hidden => { root.hidden = !root.hidden; root.reload(); }
+                        display-options(x, y) => {
+                            let open = !root.display-open;
+                            root.close-menus();
+                            Tip.text = ""; root.display-x = x; root.display-y = y;
+                            root.display-open = open;
+                        }
+                    }
+                    address := PathBar {
+                        x: parent.wrap ? 0px : 222px; y: parent.wrap ? 36px : 4px;
+                        width: parent.width - self.x; height: 28px;
+                        current-path: root.folder;
+                        crumbs: root.crumbs;
+                        enabled: !root.busy;
+                        url-edit-text <=> root.address-text;
+                        url-menu-open: root.address-menu;
+                        url-copy-serial: root.address-copy;
+                        url-paste-serial: root.address-paste;
+                        suggestions: root.address-suggestions;
+                        suggestion-ghost: root.address-ghost;
+                        suggestion-can-complete: root.address-can-complete;
+                        suggestion-index <=> root.address-suggestion-index;
+                        url-caret-serial: root.address-caret-serial;
+                        url-chosen-serial: root.address-chosen-serial;
+                        text-typed(text) => { root.address-typed(text); }
+                        list-geometry(x, y, w) => {
+                            root.address-suggestions-x = x;
+                            root.address-suggestions-y = y;
+                            root.address-suggestions-width = w;
+                        }
+                        complete-requested => { root.address-complete(); }
+                        suggestions-dismissed => { root.address-suggestions-dismissed(); }
+                        browse-requested => { root.address-browse(); }
+                        suggestion-pointed(entry) => { root.address-hovered(entry, true); }
+                        navigate-to(path) => { root.navigate(path); }
+                        request-focus => { root.focus-list(); }
+                        close-ctx-menu => { root.address-menu = false; }
+                        interacted => { root.close-menus(); }
+                        open-url-menu(x, y) => {
+                            root.close-menus();
+                            root.address-menu-x = x; root.address-menu-y = y;
+                            root.address-menu = true;
+                        }
+                    }
+                }
+                search := LineEdit {
+                    text <=> root.query;
+                    placeholder-text: Strings.picker-search;
+                    accessible-label: Strings.picker-search;
+                    enabled: !root.busy;
+                    edited(value) => { root.refilter(); }
+                    changed has-focus => { if self.has-focus { root.close-menus(); } }
+                }
+                Rectangle {
+                    min-height: 120px; vertical-stretch: 1; horizontal-stretch: 1;
+                    clip: true;
+                    list-focus := FocusScope {
+                    width: parent.width; height: parent.height;
+                    enabled: !root.busy && !root.favorite-editor;
+                    key-pressed(event) => {
+                        if event.modifiers.alt { return reject; }
+                        if event.text == Key.Return { root.activate(root.cursor); return accept; }
+                        if event.modifiers.control && (event.text == "a" || event.text == "A") { root.select-all(); return accept; }
+                        if event.text == Key.UpArrow || event.text == Key.DownArrow || event.text == Key.Home || event.text == Key.End
+                            || (root.grid-mode && (event.text == Key.LeftArrow || event.text == Key.RightArrow)) {
+                            let direction = event.text == Key.UpArrow ? 0 : event.text == Key.DownArrow ? 1
+                                : event.text == Key.Home ? 2 : event.text == Key.End ? 3 : event.text == Key.LeftArrow ? 4 : 5;
+                            let index = root.grid-mode ? root.grid-cursor(root.lattice, root.rows.length, root.cursor, direction)
+                                : direction == 2 ? 0 : direction == 3 ? root.rows.length - 1 : root.cursor + (direction == 0 ? -1 : 1);
+                            root.select(index.clamp(0, max(0, root.rows.length - 1)), false, event.modifiers.shift);
+                            return accept;
+                        }
+                        reject
+                    }
+                    Rectangle { background: Theme.surface; border-width: 1px; border-color: Theme.border; border-radius: 4px; }
+                    headers := FileColumns {
+                        visible: !root.grid-mode;
+                        x: files.content-x; y: 0px;
+                        width: max(files.width, self.content-width);
+                        columns: root.column-infos;
+                        sort-column: root.sort-column;
+                        sort-asc: root.sort-asc;
+                        context-menu(x, y) => {
+                            root.close-menus(); root.columns-menu-x = x; root.columns-menu-y = y; root.columns-menu = true;
+                        }
+                        clicked-header => { root.close-menus(); }
+                        sort-clicked(id) => { if !root.busy { root.sort-clicked(id); } }
+                        column-resized(id, w) => { root.column-resized(id, w / 1px); }
+                        column-moved(id, delta) => { root.column-moved(id, delta); }
+                    }
+                    files := FileViewport {
+                        x: 1px; y: root.grid-mode ? 1px : 32px;
+                        width: parent.width - 2px;
+                        height: parent.height - self.y - (horizontal-scroll.visible ? 14px : 1px);
+                        content-width: root.grid-mode ? self.width : max(self.width, headers.content-width);
+                        extent: root.grid-mode ? (root.rows.length == 0 ? 0px : ceil(root.rows.length / root.columns) * root.band-height + root.lattice.top)
+                            : root.list-extent * 1px;
+                        viewport-changed => { root.sync-viewport(); }
+                        for row in root.rendered-rows: Rectangle {
+                            x: root.grid-mode ? root.lattice.left + mod(row.index, root.columns) * (root.lattice.cell-width + root.lattice.gap) : 0px;
+                            y: root.grid-mode ? floor(row.index / root.columns) * root.band-height + root.lattice.top : row.visual-y * 1px;
+                            width: root.grid-mode ? root.lattice.cell-width : files.content-width;
+                            height: root.grid-mode ? root.lattice.cell-height : row.visual-h * 1px;
+                                accessible-role: list-item; accessible-label: row.name;
+                                accessible-item-selected: row.selected;
+                                FileItemView {
+                                    x: 0px; y: 0px; width: parent.width; row-h: parent.height;
+                                    name: row.name; name-base: row.name-base; name-ext: row.name-ext;
+                                    kind: row.kind; hidden: row.hidden;
+                                    is-symlink: row.symlink; is-share: row.share;
+                                    selected: row.selected; hovered: row.index == root.hovered-item;
+                                    grid-mode: root.grid-mode; preview-mode: root.previews;
+                                    thumbnail: row.thumbnail;
+                                    item-spacing: root.item-spacing;
+                                    text-font-size-override: root.text-size-override; text-font-size: root.text-size;
+                                    size: row.size; modified: row.modified; created: row.created;
+                                    age: row.age; age-bucket: row.age-bucket; ext: row.ext; path: row.path;
+                                    col-name-width: headers.col-name-width;
+                                    col-path-width: headers.col-path-width;
+                                    col-size-width: headers.col-size-width;
+                                    col-modified-width: headers.col-modified-width;
+                                    col-created-width: headers.col-created-width;
+                                    col-ext-width: headers.col-ext-width;
+                                    col-resolution-width: headers.col-resolution-width;
+                                    col-depth-width: headers.col-depth-width;
+                                    col-age-width: headers.col-age-width;
+                                    content-width: max(0px, headers.content-width - Tokens.gutter-content);
+                                    columns: root.column-infos;
+                                }
+
+                        }
+                    }
+                    pointer := TouchArea {
+                        x: files.x; y: files.y; width: files.width; height: files.height;
+                        enabled: !root.busy && !root.favorite-editor;
+                        property <length> down-x;
+                        property <length> down-y;
+                        property <int> down-item: -1;
+                        property <bool> left-down;
+                        property <bool> was-drag;
+                        changed enabled => {
+                            if !self.enabled { self.left-down = false; root.bookmark-drag = false; pan.active = false; root.hovered-item = -1; }
+                        }
+                        function item() -> int { root.item-at((self.mouse-x - files.content-x) / 1px, (self.mouse-y - files.content-y) / 1px, root.grid-mode, root.lattice) }
+                        changed has-hover => { if !self.has-hover { root.hovered-item = -1; pan.active = false; } }
+                        moved => {
+                            if root.bookmark-drag {
+                                root.move-bookmark(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                            } else if self.left-down && self.down-item >= 0 && root.rows[self.down-item].directory
+                                && (abs(self.mouse-x - self.down-x) > 6px || abs(self.mouse-y - self.down-y) > 6px) && !self.was-drag {
+                                root.bookmark-path = root.rows[self.down-item].full-path;
+                                if root.bookmark-path != "" {
+                                    root.close-menus(); self.was-drag = true; root.bookmark-drag = true;
+                                    root.move-bookmark(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                }
+                            } else if !self.left-down && !pan.active { root.hovered-item = self.item(); }
+                        }
+                        pointer-event(event) => {
+                            if event.kind == PointerEventKind.down { root.close-menus(); }
+                            if event.kind == PointerEventKind.down && event.button == PointerEventButton.middle {
+                                pan.origin-x = self.mouse-x; pan.origin-y = self.mouse-y; pan.active = true;
+                            }
+                            if event.kind == PointerEventKind.up && event.button == PointerEventButton.middle { pan.active = false; }
+                            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                                self.down-x = self.mouse-x; self.down-y = self.mouse-y;
+                                self.down-item = self.item(); self.left-down = true; self.was-drag = false;
+                                list-focus.focus(); root.select(self.down-item, event.modifiers.control, event.modifiers.shift);
+                            }
+                            if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+                                self.left-down = false;
+                                if root.bookmark-drag { root.finish-bookmark(root.bookmark-path, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+                            }
+                            if event.kind == PointerEventKind.cancel { self.left-down = false; root.bookmark-drag = false; pan.active = false; }
+                            if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                                let index = self.item();
+                                if index < 0 || root.rows[index].directory {
+                                    root.place-context(index < 0 ? root.bookmark-folder : root.rows[index].full-path, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                }
+                            }
+                        }
+                        double-clicked => {
+                            let index = self.item();
+                            if !self.was-drag && index >= 0 { root.activate(index); }
+                        }
+                        scroll-event(event) => {
+                            if event.modifiers.control { if event.delta-y != 0px { root.zoom-items(event.delta-y > 0px ? 1 : -1); } }
+                            else if event.modifiers.shift { root.scroll-view(event.delta-x != 0px ? event.delta-x : event.delta-y, 0px); }
+                            else { root.scroll-view(event.delta-x, event.delta-y); }
+                            accept
+                        }
+                    }
+                    pan := PanScroll {
+                        current-x: pointer.mouse-x; current-y: pointer.mouse-y;
+                        scroll(dx, dy) => { root.scroll-view(dx, dy); }
+                    }
+                    ScrollHandle {
+                        x: parent.width - self.width; y: files.y; width: 14px; height: files.height;
+                        visible: files.content-height > files.height;
+                        extent: files.content-height; page: files.height; offset <=> files.content-y;
+                    }
+                    horizontal-scroll := ScrollHandle {
+                        x: 0px; y: parent.height - 14px; width: parent.width; height: 14px;
+                        horizontal: true;
+                        visible: !root.grid-mode && files.content-width > files.width;
+                        extent: files.content-width; page: files.width; offset <=> files.content-x;
+                    }
+                }
+                }
+                if root.choices.length > 0: choice-scroll := ScrollView {
+                    height: max(36px, min(120px, choice-content.preferred-height));
+                    vertical-stretch: 0;
+                    horizontal-scrollbar-policy: always-off;
+                    enabled: !root.busy;
+                    // Labels are supplied and localized by the calling application.
+                    choice-content := VerticalLayout {
+                        x: 0px; y: 0px; width: choice-scroll.visible-width - 16px;
+                        spacing: 6px; padding: 2px;
+                        for choice[index] in root.choices: HorizontalLayout {
+                            spacing: 10px;
+                            Text {
+                                text: choice.label; color: Theme.foreground; wrap: word-wrap;
+                                min-width: 0px; horizontal-stretch: 1; vertical-alignment: center;
+                            }
+                            if choice.options.length == 0: CheckBox {
+                                checked: choice.selected == 1;
+                                accessible-label: choice.label;
+                                enabled: !root.busy;
+                                toggled => { root.choice-selected(index, self.checked ? 1 : 0); }
+                            }
+                            if choice.options.length > 0: ComboBox {
+                                model: choice.options; current-index: choice.selected;
+                                accessible-label: choice.label;
+                                width: max(160px, choice-scroll.visible-width * 0.45);
+                                enabled: !root.busy;
+                                selected(value) => { root.choice-selected(index, self.current-index); }
+                            }
+                        }
+                    }
+                }
+                if root.notice != "" || root.busy: Text {
+                    text: root.busy ? Strings.picker-loading : root.notice;
+                    color: Theme.foreground; wrap: word-wrap;
+                }
+                if root.multiple: Text { text: Strings.picker-multiple; color: Theme.foreground.with-alpha(0.75); wrap: word-wrap; }
+                if root.batch-hint != "": Text { text: root.batch-hint; color: Theme.foreground; wrap: word-wrap; }
+                if root.save-mode: HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: Strings.col-name; color: Theme.foreground; vertical-alignment: center; }
+                    LineEdit {
+                        text <=> root.save-name;
+                        accessible-label: Strings.col-name;
+                        enabled: !root.busy;
+                        edited(value) => { root.save-name-edited(value); }
+                        accepted(value) => { root.accept-selection(); }
+                    }
+                }
+                if root.confirm-replace: HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: Strings.picker-replace; color: Theme.foreground; wrap: word-wrap; horizontal-stretch: 1; }
+                    Button { text: Strings.paste-conflict-replace; clicked => { root.replace-confirmed(); } }
+                }
+                if root.filters.length > 0: HorizontalLayout {
+                    spacing: 10px;
+                    if root.filters.length > 0: ComboBox {
+                        model: root.filters; current-index <=> root.filter-index;
+                        enabled: !root.busy; selected(value) => { root.refilter(); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle { horizontal-stretch: 1; }
+                    Button { text: Strings.btn-cancel; clicked => { root.cancelled(); } }
+                    Button { text: root.accept-label; primary: true; enabled: root.can-accept && !root.busy; clicked => { root.accept-selection(); } }
+                }
+            }
+        }
+    }
+    if root.display-open: ViewDisplayMenu {
+        x: Flyout.pinned-x(root.display-x, self.width, root.width);
+        y: Flyout.pinned-y(root.display-y, self.height, root.height);
+        grid: root.grid-mode; previews: root.previews;
+        arrangement(grid) => { root.display-open = false; root.grid-mode = grid; root.focus-list(); }
+        preview(previews) => { root.display-open = false; root.previews = previews; root.focus-list(); }
+    }
+    // Drawn by the dialog and not by the bar: a bar sits inside a layout that
+    // clips its own content, and this has to stand over everything around it.
+    if root.address-suggestions.length > 0: PathSuggestions {
+        x: Flyout.pinned-x(root.address-suggestions-x, self.width, root.width);
+        y: Flyout.pinned-y(root.address-suggestions-y, self.height, root.height);
+        width: min(root.address-suggestions-width, root.width);
+        entries: root.address-suggestions;
+        index: root.address-suggestion-index;
+        // The bar stops editing, the dialog navigates: a click here may well
+        // leave the field holding the keyboard, and whichever way it goes the
+        // folder is reached exactly once.
+        chosen(entry) => {
+            root.address-chosen-serial += 1;
+            root.navigate(entry);
+        }
+        hovered(entry, over) => { root.address-hovered(entry, over); }
+    }
+    if root.address-menu: PathEditMenu {
+        x: Flyout.pinned-x(root.address-menu-x, self.width, root.width);
+        y: Flyout.pinned-y(root.address-menu-y, self.height, root.height);
+        copy => { root.address-menu = false; root.address-copy += 1; }
+        paste => { root.address-menu = false; root.address-paste += 1; }
+    }
+    if root.columns-menu: Rectangle {
+        x: Flyout.pinned-x(root.columns-menu-x, self.width, root.width);
+        y: Flyout.pinned-y(root.columns-menu-y, self.height, root.height);
+        width: 220px; height: 8px + root.all-columns.length * 26px;
+        background: Theme.background; border-width: 1px; border-color: Theme.border; border-radius: Tokens.radius-overlay;
+        TouchArea { }
+        VerticalLayout {
+            padding: 4px; spacing: 0px;
+            for column in root.all-columns: MenuItem {
+                label: column.label; checked: column.visible; enabled: column.id != "name";
+                clicked => { root.column-toggled(column.id); }
+            }
+        }
+    }
+    if root.place-menu || root.favorite-menu: Rectangle {
+        x: Flyout.pinned-x(root.favorite-menu-x, self.width, root.width);
+        y: Flyout.pinned-y(root.favorite-menu-y, self.height, root.height);
+        width: 260px;
+        height: root.place-menu ? 36px : (root.favorite-is-container ? 92px : 64px);
+        background: Theme.background; border-color: Theme.border; border-width: 1px; border-radius: Tokens.radius-overlay;
+        TouchArea { }
+        VerticalLayout {
+            padding: 4px; spacing: 0px;
+            if root.place-menu: MenuItem {
+                label: Strings.fav-add;
+                clicked => { root.edit-favorite("", "", root.favorite-path, ""); }
+            }
+            if root.favorite-menu: MenuItem {
+                label: Strings.fav-rename;
+                clicked => { root.edit-favorite(root.favorite-id, "", "", root.favorite-name); }
+            }
+            if root.favorite-menu && root.favorite-is-container: MenuItem {
+                label: Strings.fav-new-subcontainer;
+                clicked => { root.edit-favorite("", root.favorite-id, "", ""); }
+            }
+            if root.favorite-menu: MenuItem {
+                label: root.favorite-confirm-delete ? Strings.fav-delete-confirm : Strings.fav-delete;
+                clicked => {
+                    if root.favorite-is-container && !root.favorite-confirm-delete { root.favorite-confirm-delete = true; }
+                    else { root.favorite-delete(root.favorite-id); root.close-menus(); }
+                }
+            }
+        }
+    }
+    if root.favorite-editor: ModalBackdrop { }
+    if root.favorite-editor && root.favorite-path != "": FavoriteSaveDialog {
+        x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+        width: min(460px, root.width - 28px);
+        fav-save-target: root.favorite-path;
+        busy: root.favorite-destination-pending;
+        fav-save-alias <=> root.favorite-name;
+        fav-container-labels: root.favorite-container-labels;
+        fav-container-index <=> root.favorite-container-index;
+        fav-save-commit(alias, index) => {
+            root.favorite-save("", root.favorite-container-ids[index], root.favorite-path, alias);
+        }
+        new-container(index) => {
+            root.favorite-new-container-name = Strings.fav-new-container;
+            root.favorite-new-container-parent = index; root.favorite-new-container-focus = true;
+            root.favorite-new-container-open = true;
+        }
+        cancelled => { root.favorite-editor = false; root.focus-list(); }
+    }
+    if root.favorite-editor && root.favorite-path == "": FavoriteNameDialog {
+        x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+        width: min(460px, root.width - 28px);
+        fav-name-rename: root.favorite-id != "";
+        fav-name-value <=> root.favorite-name;
+        fav-name-invalid: !root.valid-favorite-name(root.favorite-name);
+        fav-name-focus-armed <=> root.favorite-name-focus;
+        fav-name-confirm => {
+            if root.valid-favorite-name(root.favorite-name) {
+                root.favorite-save(root.favorite-id, root.favorite-parent, "", root.favorite-name);
+                root.favorite-editor = false; root.focus-list();
+            }
+        }
+        cancelled => { root.favorite-editor = false; root.focus-list(); }
+    }
+    if root.favorite-new-container-open: ModalBackdrop { }
+    if root.favorite-new-container-open: FavoriteContainerDialog {
+        x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+        width: min(420px, root.width - 28px);
+        fav-newc-name <=> root.favorite-new-container-name;
+        fav-newc-parent-index <=> root.favorite-new-container-parent;
+        fav-newc-focus-armed <=> root.favorite-new-container-focus;
+        fav-container-labels: root.favorite-container-labels;
+        fav-save-new-container(name, index) => { root.favorite-new-container(name, root.favorite-container-ids[index]); }
+        cancelled => { root.favorite-new-container-open = false; }
+    }
+    if root.bookmark-drag || (root.favorite-drag && !picker-favorites.reorder-hover-panel): DragFeedback {
+        x: (root.bookmark-drag ? root.bookmark-x : picker-favorites.reorder-drag-abs-x) + 14px;
+        y: (root.bookmark-drag ? root.bookmark-y : picker-favorites.reorder-drag-abs-y) + 12px;
+        over-favorites: root.bookmark-drag && picker-favorites.hover-panel;
+        forbidden: true;
+    }
+    TooltipOverlay { available-width: root.width; available-height: root.height; }
+}

@@ -209,6 +209,31 @@ pub const ACTIONS: &[ActionDef] = &[
         group: ActionGroup::FileOps,
         default: "Enter",
     },
+    // Opens the selected file read-only in a preview tab, and closes that tab
+    // again from the preview itself. Space starts no name filter, so it is
+    // free in a listing; a filter already open still receives it.
+    ActionDef {
+        id: "preview",
+        group: ActionGroup::FileOps,
+        default: "Space",
+    },
+    ActionDef {
+        id: "workspace-preview",
+        group: ActionGroup::FileOps,
+        default: "Ctrl+Space",
+    },
+    // Previous and next file of the listing a preview was opened from, in a
+    // text preview too, where the arrows move the caret.
+    ActionDef {
+        id: "preview-prev-file",
+        group: ActionGroup::FileOps,
+        default: "Ctrl+PageUp",
+    },
+    ActionDef {
+        id: "preview-next-file",
+        group: ActionGroup::FileOps,
+        default: "Ctrl+PageDown",
+    },
     ActionDef {
         id: "copy",
         group: ActionGroup::FileOps,
@@ -223,6 +248,19 @@ pub const ACTIONS: &[ActionDef] = &[
         id: "paste",
         group: ActionGroup::FileOps,
         default: "Ctrl+V",
+    },
+    // Text to the clipboard, the selection's or else the current folder's,
+    // as their context menu entries do. Copying the files themselves keeps
+    // the bare Ctrl+C.
+    ActionDef {
+        id: "copy-path",
+        group: ActionGroup::FileOps,
+        default: "Ctrl+Alt+C",
+    },
+    ActionDef {
+        id: "copy-name",
+        group: ActionGroup::FileOps,
+        default: "Ctrl+Shift+C",
     },
     ActionDef {
         id: "rename",
@@ -290,6 +328,31 @@ pub const ACTIONS: &[ActionDef] = &[
         group: ActionGroup::ViewOptions,
         default: "Ctrl+P",
     },
+    // Shipped unassigned: Ctrl+G already cycles the folder placement, and no
+    // other mnemonic is free on every layout. The actions are listed so a
+    // chord can be bound to them.
+    ActionDef {
+        id: "cycle-group-by",
+        group: ActionGroup::ViewOptions,
+        default: "",
+    },
+    // Turns the manual order of the current folder on or off. Leaving it
+    // discards the order, which the interface confirms first.
+    ActionDef {
+        id: "toggle-manual-order",
+        group: ActionGroup::ViewOptions,
+        default: "Ctrl+M",
+    },
+    ActionDef {
+        id: "sections-collapse-all",
+        group: ActionGroup::ViewOptions,
+        default: "",
+    },
+    ActionDef {
+        id: "sections-expand-all",
+        group: ActionGroup::ViewOptions,
+        default: "",
+    },
     // ----- Application -----
     ActionDef {
         id: "save-workspace",
@@ -354,7 +417,67 @@ pub const ACTIONS: &[ActionDef] = &[
         group: ActionGroup::App,
         default: "Ctrl+9",
     },
+    // Step through the pinned workspaces in slot order, wrapping at both
+    // ends. Page Up moves towards the higher numbers.
+    ActionDef {
+        id: "quicklaunch-next",
+        group: ActionGroup::App,
+        default: "Alt+PageUp",
+    },
+    ActionDef {
+        id: "quicklaunch-prev",
+        group: ActionGroup::App,
+        default: "Alt+PageDown",
+    },
 ];
+
+/// Actions a double-click on an empty part of a view can run, in the order
+/// the settings offer them. Each one is an id of [`ACTIONS`], run exactly as
+/// its keyboard shortcut would be, on the view that was double-clicked.
+/// Actions that need a precise target, such as copying, renaming or
+/// deleting, are left out: an empty area designates nothing, and its first
+/// click has already cleared the selection.
+pub const DOUBLE_CLICK_ACTIONS: &[&str] = &[
+    "nav-parent",
+    "nav-back",
+    "nav-forward",
+    "nav-home",
+    "refresh",
+    "focus-address",
+    "focus-search",
+    "select-all",
+    "tab-new",
+    "tab-close",
+    "tab-reopen-closed",
+    "tab-next",
+    "tab-prev",
+    "view-next",
+    "view-prev",
+    "terminal",
+    "toggle-hidden",
+    "toggle-view-mode",
+    "save-workspace",
+    "open-workspaces",
+];
+
+/// Action of a double-click on the empty area of a view, by default.
+pub const EMPTY_AREA_DOUBLE_CLICK_DEFAULT: &str = "nav-parent";
+/// Action of a double-click in the left margin of a view, by default.
+pub const GUTTER_DOUBLE_CLICK_DEFAULT: &str = "select-all";
+
+/// Position of `id` in [`DOUBLE_CLICK_ACTIONS`], or of `fallback` when `id`
+/// is not offered there.
+pub fn double_click_index(id: &str, fallback: &str) -> usize {
+    DOUBLE_CLICK_ACTIONS
+        .iter()
+        .position(|candidate| *candidate == id)
+        .or_else(|| {
+            DOUBLE_CLICK_ACTIONS
+                .iter()
+                .position(|candidate| *candidate == fallback)
+        })
+        .unwrap_or(0)
+}
 
 /// Normalized combination. Structural equality means "same shortcut".
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -703,6 +826,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn double_click_actions_are_distinct_keyboard_actions() {
+        for (index, id) in DOUBLE_CLICK_ACTIONS.iter().enumerate() {
+            assert!(ACTIONS.iter().any(|action| action.id == *id), "{id}");
+            assert!(!DOUBLE_CLICK_ACTIONS[..index].contains(id), "{id} twice");
+        }
+        for default in [EMPTY_AREA_DOUBLE_CLICK_DEFAULT, GUTTER_DOUBLE_CLICK_DEFAULT] {
+            assert!(DOUBLE_CLICK_ACTIONS.contains(&default), "{default}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_double_click_action_falls_back() {
+        assert_eq!(
+            DOUBLE_CLICK_ACTIONS[double_click_index("refresh", "nav-parent")],
+            "refresh"
+        );
+        assert_eq!(
+            DOUBLE_CLICK_ACTIONS[double_click_index("delete", GUTTER_DOUBLE_CLICK_DEFAULT)],
+            GUTTER_DOUBLE_CLICK_DEFAULT
+        );
+    }
+
+    #[test]
     fn no_two_actions_share_a_default_combination() {
         // A duplicate default would hand one combination to two actions, and
         // only one of them would ever answer. The catalogue is the place where
@@ -781,6 +927,7 @@ mod tests {
         );
         for (chord, action) in [
             ("Ctrl+Shift+B", "tab-bar-toggle"),
+            ("Ctrl+Space", "workspace-preview"),
             ("Tab", "view-next"),
             ("Shift+Tab", "view-prev"),
             ("ArrowLeft", "cursor-left"),
@@ -843,6 +990,32 @@ mod tests {
             km.action_for(&Chord::parse("Ctrl+Shift+T").unwrap()),
             Some("tab-reopen-closed")
         );
+    }
+
+    #[test]
+    fn manual_order_toggle_has_its_default() {
+        let km = Keymap::build(&BTreeMap::new());
+        assert_eq!(km.chord_of("toggle-manual-order"), "Ctrl+M");
+        assert_eq!(
+            km.action_for(&Chord::parse("Ctrl+M").unwrap()),
+            Some("toggle-manual-order")
+        );
+    }
+
+    #[test]
+    fn copy_path_and_copy_name_have_their_own_defaults() {
+        let km = Keymap::build(&BTreeMap::new());
+        for (id, chord) in [("copy-path", "Ctrl+Alt+C"), ("copy-name", "Ctrl+Shift+C")] {
+            assert_eq!(km.chord_of(id), chord);
+            assert_eq!(km.action_for(&Chord::parse(chord).unwrap()), Some(id));
+        }
+        // Copying the files themselves keeps the bare combination.
+        assert_eq!(
+            km.action_for(&Chord::parse("Ctrl+C").unwrap()),
+            Some("copy")
+        );
+        // A letter typed with AltGr on another layout is not the C key.
+        assert_eq!(km.action_for(&Chord::parse("Ctrl+Alt+ć").unwrap()), None);
     }
 
     #[test]

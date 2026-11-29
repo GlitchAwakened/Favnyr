@@ -12,6 +12,10 @@
 //! initial population, network paths, and expensive work (thumbnails,
 //! recursive mtime, image metadata) are offloaded to background threads.
 
+use crate::favorites_view::fav_drag_target;
+use crate::path_bar::breadcrumbs;
+use crate::row_labels::{column_info, reorder_column_by_delta};
+
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::cmp::Reverse;
@@ -39,7 +43,10 @@ use favnyr_core::favorites::{self, FlatFav};
 use favnyr_core::folder_state::FolderStateStore;
 use favnyr_core::fs as rfs;
 use favnyr_core::fs::ops::{self};
-use favnyr_core::fs::{Entry, FileKind, GroupMode, SecondarySort, SortColumn, SortOrder};
+use favnyr_core::fs::{
+    Entry, ExtensionKey, FileKind, GroupBy, GroupMode, GroupSettings, Initial, SecondarySort,
+    SectionKey, SortColumn, SortOrder,
+};
 use favnyr_core::layout::{Layout, LayoutNode, NodePath, Rect, SplitDir};
 use favnyr_core::openers;
 use favnyr_core::shortcuts::{self, Chord};
@@ -52,34 +59,46 @@ use favnyr_core::{Config, Lang, paths};
 use crate::actions;
 use crate::clipboard;
 use crate::i18n;
+use crate::item_geometry;
+#[cfg(test)]
+use crate::item_geometry::zoom_to_height;
+use crate::item_geometry::{COMPACT_ICON_ROW_HEIGHT, effective_row_height};
 use crate::openwith;
+use crate::preview_images::{image_from_thumb, reserves_preview_space, thumbnail_kind_for_row};
+use crate::sidebar::drive_space_ui;
 use crate::transfer::TransferMeter;
 use favnyr_core::columns::{self, ColumnSpec};
 
 use crate::{
-    ColumnInfo, Crumb, CtxNav, FavNode, FileRow, KeyAdapter, MainWindow, MenuShortcuts, OpProgress,
-    OpenerItem, OrphanRow, OwRecipe, PanelBox, PanelView, ShellCtxEntry, ShellExtRow, ShortcutCap,
-    ShortcutGroup, ShortcutRow, SidebarPlace, SplitterView, TabInfo, WorkspaceEntry,
+    ColumnInfo, CtxNav, FavNode, FileRow, KeyAdapter, MainWindow, MenuShortcuts, NavKeys,
+    OpProgress, OpenerItem, OrphanRow, OwRecipe, PanelBox, PanelView, PreviewMatch, PreviewView,
+    SectionRow, ShellCtxEntry, ShellExtRow, ShortcutCap, ShortcutGroup, ShortcutRow, SidebarPlace,
+    SplitterView, TabInfo, WorkspaceEntry,
 };
 
 /// Minimum ratio for one side of a split (guards against degenerate panels).
 const MIN_SPLIT_RATIO: f32 = 0.08;
 
+mod address_complete;
 mod ambiguous;
 mod app_picker;
 mod archive;
 mod bulk_rename;
 mod folder_stats;
-mod item_geometry;
+mod preview;
 mod properties;
 mod recovery;
 #[cfg(windows)]
 mod registered_documents;
 mod search;
 mod shutdown;
+mod sidebar_hidden;
+mod sidebar_tree;
 mod tabs;
+mod terminals;
 #[cfg(test)]
 mod thumbnail_tests;
+mod workspace_quicklaunch;
 
 use crate::{TabBarState, TabDropGap, TabGroupChoice};
 use favnyr_core::reorder;
@@ -87,7 +106,10 @@ use tabs::projection::vbar_width;
 use tabs::{Tab, TabBook, TabDisplayDefaults, tab_from_state, tab_to_state};
 
 use folder_stats::{Job as FolderStatsJob, request_folder_stats};
-use item_geometry::{GridLayout, ItemAnchor, ItemBand, ItemBands};
+use item_geometry::{
+    GridLayout, GridSpan, ItemAnchor, ItemBand, ItemBands, SectionedGrid, grid_from_ui,
+    grid_image_size, grid_to_ui,
+};
 
 // ---------- Internal clipboard ----------
 
@@ -129,6 +151,11 @@ struct IncomingDropStaging {
 struct ClipboardState {
     paths: Vec<PathBuf>,
     op: Option<ClipOp>,
+    /// The system clipboard received these files too. Once it stops offering
+    /// them, something else was copied since, here or in another application.
+    /// Where it could not take them (no backend for this session), it says
+    /// nothing about them and these paths remain the only record.
+    shared: bool,
 }
 
 /// Paste operation currently resolving name conflicts.
@@ -143,19 +170,86 @@ struct PasteJob {
     source_order: Vec<PathBuf>,
     /// Sources still waiting to be arbitrated (name conflict).
     pending: std::collections::VecDeque<PathBuf>,
-    /// Triples (source, final target, overwrite) ready to execute. `overwrite =
-    /// true` ("Replace" resolution) → the worker deletes the existing target
-    /// before the copy/move; `false` (rename / no conflict) → the
-    /// target is guaranteed to be free.
-    resolved: Vec<(PathBuf, PathBuf, bool)>,
+    /// Triples (source, final target, placement) ready to execute.
+    resolved: Vec<(PathBuf, PathBuf, Placement)>,
     /// Source whose conflict is currently shown in the popup.
     current: Option<PathBuf>,
+    /// Conflicts this paste met, for the "1 / 3" counter of the popup.
+    conflicts: usize,
+    /// Answer given once for every conflict left ("Apply to the others").
+    apply_to_rest: Option<ConflictChoice>,
     /// Keeps external staging data alive until this paste is resolved and its
     /// background copy/move has completed.
     transient_cleanup: Option<TransientDropGuard>,
     /// Requested position when an internal drag targets a manual-order view.
     /// Clipboard and external OLE pastes leave it empty.
     manual_insertion: Option<ManualOrderInsertion>,
+}
+
+/// How a pasted item reaches its target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placement {
+    /// The target is free (no conflict, or a new name).
+    Free,
+    /// The existing target goes to the trash first.
+    Replace,
+    /// A folder is merged into the existing folder of the same name.
+    Merge,
+}
+
+/// An answer of the conflict popup, as the interface numbers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConflictChoice {
+    /// Merge two folders, or replace a file.
+    Primary,
+    /// Keep both, the pasted item under another name.
+    KeepBoth,
+    Skip,
+}
+
+impl ConflictChoice {
+    fn from_ui(choice: i32) -> Self {
+        match choice {
+            0 => Self::Primary,
+            1 => Self::KeepBoth,
+            _ => Self::Skip,
+        }
+    }
+}
+
+/// What faces what in a name conflict, which decides the answers offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConflictKind {
+    /// Two files: replace, keep both or skip.
+    Files,
+    /// Two folders: merge, keep both or skip.
+    Folders,
+    /// A file and a folder: nothing merges; replacing is offered, never
+    /// assumed, so it is asked each time.
+    Mixed,
+    /// Only another name makes sense: a copy into its own folder, a target
+    /// another item of this paste or a running operation already claims, or
+    /// a folder pasted into a folder of its own.
+    RenameOnly,
+}
+
+impl ConflictKind {
+    fn to_ui(self) -> i32 {
+        match self {
+            Self::Files => 0,
+            Self::Folders => 1,
+            Self::Mixed => 2,
+            Self::RenameOnly => 3,
+        }
+    }
+
+    /// The answer preselected in the popup.
+    fn default_choice(self) -> ConflictChoice {
+        match self {
+            Self::Files | Self::Folders => ConflictChoice::Primary,
+            Self::Mixed | Self::RenameOnly => ConflictChoice::KeepBoth,
+        }
+    }
 }
 
 impl PasteJob {
@@ -241,6 +335,16 @@ struct Panel {
     thumbnail_restore_top: Cell<Option<f32>>,
     viewport_height: Cell<f32>,
     item_grid: Cell<Option<GridLayout>>,
+    /// Sections of the listing shown, in order, with their header bands.
+    /// Empty for a flat listing.
+    sections: RefCell<Vec<Section>>,
+    /// The sections as Slint renders them; replaced in place so a publication
+    /// never rewrites the `PanelView` that carries it.
+    sections_model: Rc<VecModel<SectionRow>>,
+    /// Rows hidden by a collapsed section, kept with their thumbnails and
+    /// computed data so expanding the section restores them without reading
+    /// the folder again. Never selected while here.
+    stashed_rows: RefCell<Vec<FileRow>>,
     /// Half-open interval currently accepted by `rendered_rows_model`.
     rendered_first: Cell<usize>,
     rendered_end: Cell<usize>,
@@ -350,6 +454,9 @@ impl Panel {
             thumbnail_restore_top: Cell::new(None),
             viewport_height: Cell::new(DEFAULT_RENDER_VIEWPORT_HEIGHT),
             item_grid: Cell::new(None),
+            sections: RefCell::new(Vec::new()),
+            sections_model: Rc::new(VecModel::default()),
+            stashed_rows: RefCell::new(Vec::new()),
             rendered_first: Cell::new(0),
             rendered_end: Cell::new(0),
             displayed_path: initial,
@@ -406,7 +513,7 @@ impl Panel {
         let tabs = dirs
             .iter()
             .zip(&view.tabs)
-            .map(|(path, saved)| Tab::restored(path.clone(), saved))
+            .map(|(path, saved)| Tab::received(path.clone(), saved))
             .collect();
         let mut panel = Self::from_book(
             TabBook {
@@ -442,19 +549,108 @@ impl Panel {
 
     /// Replaces the logical model, marking BEFORE the notification the small
     /// interval to render around the current viewport.
-    fn replace_rows(&self, mut rows: Vec<FileRow>) {
+    /// A plain replacement is a flat listing: no section, nothing stashed.
+    fn replace_rows(&self, rows: Vec<FileRow>) {
+        self.sections.borrow_mut().clear();
+        self.stashed_rows.borrow_mut().clear();
+        self.publish_rows(rows);
+    }
+
+    /// Installs an arrangement: sections and stash first, so the render
+    /// window below is computed on the geometry the sections give the rows.
+    fn install_arranged(&self, arranged: Arranged) {
+        *self.sections.borrow_mut() = arranged.sections;
+        *self.stashed_rows.borrow_mut() = arranged.stashed;
+        self.publish_rows(arranged.shown);
+    }
+
+    fn publish_rows(&self, mut rows: Vec<FileRow>) {
         self.has_ambiguous_files
             .set(rows.iter().any(|row| ambiguous::rule(row).is_some()));
         let (first, end) = mark_render_window(
             &mut rows,
             self.viewport_top.get(),
             self.viewport_height.get(),
-            self.item_grid.get(),
+            self.sectioned_grid(),
         );
         self.rendered_first.set(first);
         self.rendered_end.set(end);
         self.rows_model.set_vec(rows);
         self.bump_rows_revision();
+    }
+
+    /// The grid as the rows are laid out in it, sections included; `None`
+    /// while the list is shown.
+    fn sectioned_grid(&self) -> Option<SectionedGrid> {
+        let layout = self.item_grid.get()?;
+        Some(SectionedGrid {
+            layout,
+            spans: grid_spans(&self.sections.borrow()),
+        })
+    }
+
+    /// The lattice a new arrangement of the rows must follow. The tab decides,
+    /// not the last lattice Slint published: after a switch to the list, that
+    /// one lingers until the view reports its next viewport, and laying the
+    /// sections out on it would leave the rows without their header bands.
+    fn arranged_grid(&self) -> Option<GridLayout> {
+        let tab = &self.tabs.tabs[self.tabs.active];
+        if tab.item_arrangement == ItemArrangement::Grid {
+            self.item_grid.get()
+        } else {
+            None
+        }
+    }
+
+    /// Places the sections again after the grid changed, and pushes their new
+    /// bands to Slint in place: a resize touches these few headers, not the
+    /// rows.
+    fn relayout_sections(&self) {
+        let Some(layout) = self.item_grid.get() else {
+            return;
+        };
+        let mut sections = self.sections.borrow_mut();
+        if sections.is_empty() {
+            return;
+        }
+        let shown: Vec<usize> = sections.iter().map(|section| section.shown).collect();
+        let placed = SectionedGrid::lay_out(layout, &shown, SECTION_HEADER_HEIGHT);
+        for (section, span) in sections.iter_mut().zip(&placed.spans) {
+            section.top = span.header_top;
+            section.grid_top = span.top;
+        }
+        for (index, section) in sections.iter().enumerate() {
+            if let Some(mut row) = self.sections_model.row_data(index)
+                && (row.top != section.top || row.grid_top != section.grid_top)
+            {
+                row.top = section.top;
+                row.grid_top = section.grid_top;
+                self.sections_model.set_row_data(index, row);
+            }
+        }
+    }
+
+    /// Every row of the current listing, shown or stashed, back in listing
+    /// order, with the sections they fall into. Rows are cloned: the caller
+    /// arranges them again and installs the result. `colored_folders` says
+    /// whether that arrangement subdivides folders by colour, a fact of the
+    /// tab and of the manual order rather than of the rows.
+    fn listing(&self, colored_folders: bool) -> Listing {
+        self.listing_with(self.rows_model.iter().collect(), colored_folders)
+    }
+
+    /// The listing again, with `shown` standing for the rows of the model:
+    /// a caller that changed their visuals hands them back here.
+    fn listing_with(&self, mut rows: Vec<FileRow>, colored_folders: bool) -> Listing {
+        rows.extend(self.stashed_rows.borrow().iter().cloned());
+        // A section is either fully shown or fully stashed, so a stable sort
+        // by section restores the listing order.
+        rows.sort_by_key(|row| row.section);
+        Listing {
+            rows,
+            sections: self.sections.borrow().clone(),
+            colored_folders,
+        }
     }
 }
 
@@ -480,6 +676,17 @@ fn new_row_models() -> (Rc<VecModel<FileRow>>, ModelRc<FileRow>) {
     let rows = Rc::new(VecModel::<FileRow>::default());
     let rendered = FilterModel::new(rows.clone(), file_row_is_rendered as fn(&FileRow) -> bool);
     (rows, ModelRc::new(rendered))
+}
+
+/// What a worker needs to list and order one panel's folder at startup.
+struct InitialListingJob {
+    panel: usize,
+    path: PathBuf,
+    show_hidden: bool,
+    sort: SortState,
+    group_mode: GroupMode,
+    sections: Option<GroupSettings>,
+    manual_order: bool,
 }
 
 type AsyncListingResult = std::result::Result<(Vec<Entry>, usize), bool>;
@@ -543,14 +750,19 @@ struct OpHandle {
     /// Cooperative cancellation flag shared with the worker thread. `None` for
     /// operations that cannot be interrupted (restoring from the trash).
     cancel: Option<Arc<AtomicBool>>,
-    /// Item to highlight (selection + scroll) once THIS operation finishes: the
-    /// final target of a paste/move. A full path, since the active view may have
-    /// changed folder during the copy — in that case nothing is highlighted.
-    pending_focus: Option<PathBuf>,
+    /// Items to select once THIS operation finishes: the final targets of a
+    /// paste/move, in the order they were pasted. Full paths, since the active
+    /// view may have changed folder during the copy, in which case nothing is
+    /// highlighted. Empty for an operation that leaves nothing to show.
+    pending_focus: Vec<PathBuf>,
     /// Paths this operation WRITES to. Held until it completes so that another
     /// operation started meanwhile cannot resolve to the same destination.
     /// Deletions write nothing and reserve nothing.
     targets: Vec<PathBuf>,
+    /// Paths this operation READS or removes: the items a copy reads, a move
+    /// takes away, a deletion removes or an archive packs. A rename must not
+    /// pull them, or a folder holding them, from under the running worker.
+    sources: Vec<PathBuf>,
     /// Source and destination names whose content-thumbnail identity may have
     /// changed when this operation finishes.
     thumbnail_invalidations: Vec<PathBuf>,
@@ -634,6 +846,30 @@ impl OpRegistry {
         self.reserved.borrow().contains(&reservation_key(path))
     }
 
+    /// `true` if a running operation reads, removes or writes one of these
+    /// paths, a folder holding one of them, or an item inside one of them.
+    /// A rename asks this before it moves anything, so it only waits for the
+    /// operations that actually work where it would. Both sides are looked
+    /// up through their ancestors in a set, which keeps the cost linear in
+    /// the number of paths rather than in their product.
+    fn touches(&self, paths: &[PathBuf]) -> bool {
+        let active = self.active.borrow();
+        let busy: HashSet<PathBuf> = active
+            .values()
+            .flat_map(|handle| handle.sources.iter().chain(&handle.targets))
+            .map(|path| reservation_key(path))
+            .collect();
+        if busy.is_empty() {
+            return false;
+        }
+        let wanted: HashSet<PathBuf> = paths.iter().map(|path| reservation_key(path)).collect();
+        let within = |set: &HashSet<PathBuf>, path: &Path| {
+            path.ancestors().any(|ancestor| set.contains(ancestor))
+        };
+        wanted.iter().any(|path| within(&busy, path))
+            || busy.iter().any(|path| within(&wanted, path))
+    }
+
     /// Raises the cancellation flag of one operation, if it is still running
     /// and interruptible. Unknown or uninterruptible ids are a no-op.
     fn cancel(&self, id: i32) {
@@ -668,71 +904,6 @@ fn set_col_width(cols: &mut [ColumnSpec], id: &str, w: f32) {
     }
 }
 
-/// Reorders column `id` based on a **horizontal move** `delta_px`
-/// (signed). Computes the new slot from the widths of the
-/// visible columns (the `name` anchor stays first). Hidden columns are
-/// kept (pushed to the end of the list).
-fn reorder_column_by_delta(cols: &mut Vec<ColumnSpec>, id: &str, delta_px: f32) {
-    if id == "name" {
-        return;
-    }
-    // Visible columns (id, effective width) in order.
-    let vis: Vec<(String, f32)> = cols
-        .iter()
-        .filter(|c| c.visible)
-        .map(|c| {
-            let w = if c.width > 0.0 {
-                c.width
-            } else {
-                columns::default_width(&c.id)
-            };
-            (c.id.clone(), w)
-        })
-        .collect();
-    let Some(cur) = vis.iter().position(|(i, _)| i == id) else {
-        return;
-    };
-    // Includes the inter-column gap (= `Tokens.col-gap`) to match the
-    // offsets/preview on the GUI side.
-    const COL_GAP: f32 = 8.0;
-    // Current center of the dragged column + movement = target center.
-    let left_before: f32 = vis[..cur].iter().map(|(_, w)| w + COL_GAP).sum();
-    let new_center = left_before + vis[cur].1 / 2.0 + delta_px;
-
-    // Target "gap" in the STATIC layout (columns in place, like the
-    // preview): the 1st gap whose column midpoint is past the target center.
-    let mut gap = vis.len();
-    let mut x = 0.0_f32;
-    for (k, (_, w)) in vis.iter().enumerate() {
-        if new_center < x + w / 2.0 {
-            gap = k;
-            break;
-        }
-        x += w + COL_GAP;
-    }
-    let gap = gap.max(1); // ≥ 1 → always after the `name` anchor
-
-    // Removes the dragged column then adjusts the gap, whose index shifts when
-    // the source was before the target.
-    let mut order: Vec<String> = vis.iter().map(|(i, _)| i.clone()).collect();
-    order.remove(cur);
-    let t = if gap > cur { gap - 1 } else { gap };
-    let t = t.clamp(1, order.len());
-    order.insert(t, id.to_string());
-
-    // Rebuilds: visible columns in the new order, then the hidden ones.
-    let mut new: Vec<ColumnSpec> = Vec::with_capacity(cols.len());
-    for oid in &order {
-        if let Some(spec) = cols.iter().find(|c| &c.id == oid) {
-            new.push(spec.clone());
-        }
-    }
-    for c in cols.iter().filter(|c| !c.visible) {
-        new.push(c.clone());
-    }
-    *cols = columns::sanitize(new);
-}
-
 /// Pushes the DEFAULT columns (config) to the Settings panel.
 fn push_settings_columns(window: &MainWindow, lang: Lang, cols: &[ColumnSpec]) {
     let infos: Vec<ColumnInfo> = columns::sanitize(cols.to_vec())
@@ -760,28 +931,6 @@ fn column_info_explicit(lang: Lang, c: &ColumnSpec, offset: f32) -> ColumnInfo {
         _ => {}
     }
     info
-}
-
-/// Builds a `ColumnInfo` (id + i18n label + visible + offset) for the GUI.
-fn column_info(lang: Lang, c: &ColumnSpec, offset: f32) -> ColumnInfo {
-    let label = match c.id.as_str() {
-        "name" => i18n::tr(lang, "col_name").into(),
-        "path" => i18n::tr(lang, "col_path").into(),
-        "size" => i18n::tr(lang, "col_size").into(),
-        "modified" => i18n::tr(lang, "col_modified").into(),
-        "created" => i18n::tr(lang, "col_created").into(),
-        "age" => i18n::tr(lang, "col_age").into(),
-        "ext" => i18n::tr(lang, "col_ext").into(),
-        "resolution" => i18n::tr(lang, "col_resolution").into(),
-        "depth" => i18n::tr(lang, "col_depth").into(),
-        other => other.into(),
-    };
-    ColumnInfo {
-        id: c.id.clone().into(),
-        label,
-        visible: c.visible,
-        offset,
-    }
 }
 
 // ---------- Shared application state ----------
@@ -832,6 +981,8 @@ pub struct AppState {
     /// Paste in progress (resolving name conflicts). `None` at rest.
     paste_job: Rc<RefCell<Option<PasteJob>>>,
     archive: Rc<archive::State>,
+    /// Requests and results of the previews shown by preview tabs.
+    preview: Rc<preview::State>,
     shutdown: Rc<shutdown::State>,
     tab_ipc: Rc<tabs::ipc::State>,
     /// Tab drag in progress. Shared so a drop query can tell what is being
@@ -854,10 +1005,11 @@ pub struct AppState {
     op_deliveries: Arc<std::sync::Mutex<VecDeque<OpDelivery>>>,
     /// Long operations currently in flight. Empty at rest.
     ops: Rc<OpRegistry>,
-    /// Item the next re-listing should select and scroll to — the result of the
-    /// last operation to finish. Staged here rather than applied on the spot:
-    /// the row only exists once the views have been re-read.
-    focus_after_refresh: Rc<RefCell<Option<PathBuf>>>,
+    /// Items the next re-listing should select, and the first of them scroll to:
+    /// the result of the last operation to finish. Staged here rather than
+    /// applied on the spot, since the rows only exist once the views have been
+    /// re-read.
+    focus_after_refresh: Rc<RefCell<Vec<PathBuf>>>,
     /// One row per operation toast on screen. Tracks `ops` loosely: a row only
     /// appears past the deferred-appearance threshold, and outlives its
     /// operation until the toast is dismissed.
@@ -993,6 +1145,11 @@ pub struct AppState {
     fav_save_pending: Rc<RefCell<Vec<PathBuf>>>,
     /// Container ids in the popup dropdown order (index 0 = root).
     fav_container_ids: Rc<RefCell<Vec<String>>>,
+    /// Subfolders unfolded under the places of the side panel. Session only.
+    sidebar_tree: Rc<sidebar_tree::State>,
+    /// The folder read behind the address bar, for the names it offers while
+    /// one is being typed. Session only.
+    address_completion: Rc<crate::path_bar::Completion>,
     /// Last drives signature seen. The periodic poll of the
     /// "Drives" sidebar compares `places::drives_signature()` to this value
     /// and only rebuilds the model if it has changed (subst, USB, `net use`…).
@@ -1013,10 +1170,11 @@ pub struct AppState {
     /// Has the lazy shell menu probe already run? Only once
     /// per session: right-clicks then enrich the list.
     shell_scanned: Rc<Cell<bool>>,
-    /// Screen (OS) scale captured ONCE at startup, BEFORE any application
-    /// UI zoom. Stable reference for `apply_ui_scale` (scale = base ×
-    /// factor). `0.0` = not yet captured.
+    /// Latest native OS scale, kept separate from Favnyr's UI zoom.
+    /// Updated after startup and native DPI changes so `apply_ui_scale` can
+    /// always compute `native scale x user factor`. `0.0` means unknown.
     ui_base_scale: Rc<Cell<f32>>,
+    window_placement: Rc<crate::window_placement::State>,
 }
 
 /// Maximum number of panels. Splits are "unlimited" by design;
@@ -1089,6 +1247,7 @@ impl AppState {
             folder_drag_path: Rc::new(RefCell::new(None)),
             paste_job: Rc::new(RefCell::new(None)),
             archive: Rc::new(archive::State::default()),
+            preview: Rc::new(preview::State::default()),
             shutdown: Rc::new(shutdown::State::default()),
             tab_ipc: Rc::new(tabs::ipc::State::default()),
             tab_drag: Rc::new(tabs::drag::Session::default()),
@@ -1099,7 +1258,7 @@ impl AppState {
             last_trashed: Rc::new(RefCell::new(None)),
             op_deliveries: Arc::new(std::sync::Mutex::new(VecDeque::new())),
             ops: Rc::new(OpRegistry::default()),
-            focus_after_refresh: Rc::new(RefCell::new(None)),
+            focus_after_refresh: Rc::default(),
             ops_model: Rc::new(VecModel::default()),
             thumb_scheduler: Arc::new(ThumbScheduler::new()),
             thumb_cache: Rc::new(RefCell::new(ThumbLru::new(512))),
@@ -1148,6 +1307,8 @@ impl AppState {
             ow_pick_ctx: Rc::new(RefCell::new(None)),
             fav_save_pending: Rc::new(RefCell::new(Vec::new())),
             fav_container_ids: Rc::new(RefCell::new(Vec::new())),
+            sidebar_tree: Rc::new(sidebar_tree::State::default()),
+            address_completion: Rc::default(),
             last_drives_sig: Rc::new(Cell::new(0)),
             ephemeral: Rc::new(Cell::new(false)),
             shell_menu: Rc::new(RefCell::new(None)),
@@ -1155,6 +1316,7 @@ impl AppState {
             shell_known: Rc::new(RefCell::new(Vec::new())),
             shell_scanned: Rc::new(Cell::new(false)),
             ui_base_scale: Rc::new(Cell::new(0.0)),
+            window_placement: Rc::new(crate::window_placement::State::default()),
         }
     }
 
@@ -1184,6 +1346,7 @@ impl AppState {
             folder_drag_path: Rc::new(RefCell::new(None)),
             paste_job: Rc::new(RefCell::new(None)),
             archive: Rc::new(archive::State::default()),
+            preview: Rc::new(preview::State::default()),
             shutdown: Rc::new(shutdown::State::default()),
             tab_ipc: Rc::new(tabs::ipc::State::default()),
             tab_drag: Rc::new(tabs::drag::Session::default()),
@@ -1194,7 +1357,7 @@ impl AppState {
             last_trashed: Rc::new(RefCell::new(None)),
             op_deliveries: Arc::new(std::sync::Mutex::new(VecDeque::new())),
             ops: Rc::new(OpRegistry::default()),
-            focus_after_refresh: Rc::new(RefCell::new(None)),
+            focus_after_refresh: Rc::default(),
             ops_model: Rc::new(VecModel::default()),
             thumb_scheduler: Arc::new(ThumbScheduler::new()),
             thumb_cache: Rc::new(RefCell::new(ThumbLru::new(512))),
@@ -1243,6 +1406,8 @@ impl AppState {
             ow_pick_ctx: Rc::new(RefCell::new(None)),
             fav_save_pending: Rc::new(RefCell::new(Vec::new())),
             fav_container_ids: Rc::new(RefCell::new(Vec::new())),
+            sidebar_tree: Rc::new(sidebar_tree::State::default()),
+            address_completion: Rc::default(),
             last_drives_sig: Rc::new(Cell::new(0)),
             ephemeral: Rc::new(Cell::new(false)),
             shell_menu: Rc::new(RefCell::new(None)),
@@ -1250,6 +1415,7 @@ impl AppState {
             shell_known: Rc::new(RefCell::new(Vec::new())),
             shell_scanned: Rc::new(Cell::new(false)),
             ui_base_scale: Rc::new(Cell::new(0.0)),
+            window_placement: Rc::new(crate::window_placement::State::default()),
         };
         // A single read at startup: subsequent live comparisons are
         // entirely in memory.
@@ -1516,10 +1682,12 @@ pub fn install(window: &MainWindow, state: AppState) {
     shutdown::install(window, &state);
     recovery::install(window, &state);
     archive::install(window, &state);
+    preview::install(window, &state);
     bulk_rename::install(window, &state);
     #[cfg(windows)]
     registered_documents::install(window, &state);
     search::install(window, &state);
+    address_complete::install(window, &state);
     // (The row model of the active panel no longer needs to be pushed as a
     // global `rows` — each panel carries its own model in
     // its PanelView via update_panels_ui.)
@@ -1534,6 +1702,37 @@ pub fn install(window: &MainWindow, state: AppState) {
     }
     let cfg = state.snapshot_config();
     apply_language(window, cfg.language);
+    window.set_restore_window_position(cfg.restore_window_position);
+    window.set_restore_window_monitor(cfg.restore_window_monitor);
+    {
+        let placement_state = state.clone();
+        let scale_state = state.clone();
+        let scale_window = window.as_weak();
+        crate::window_placement::install(
+            window,
+            state.window_placement.clone(),
+            &cfg,
+            !state.ephemeral.get(),
+            move || placement_state.config.borrow().restore_window_position,
+            move |native_scale| {
+                if !native_scale.is_finite() || native_scale <= 0.0 {
+                    return;
+                }
+                scale_state.ui_base_scale.set(native_scale);
+                let st = scale_state.clone();
+                let weak = scale_window.clone();
+                // The native event must reach Slint before Favnyr applies its
+                // multiplier, otherwise Wayland's scale update wins last.
+                defer(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    let factor = st.config.borrow().ui_scale;
+                    apply_ui_scale(&window, &st, factor);
+                });
+            },
+        );
+    }
     // One toast row per running operation, owned by the state so that the
     // worker threads can address a row by its operation id.
     window.set_ops(state.ops_model.clone().into());
@@ -1543,6 +1742,7 @@ pub fn install(window: &MainWindow, state: AppState) {
     window.set_platform_linux(cfg!(target_os = "linux"));
     {
         let st = state.clone();
+        let previews = Rc::clone(&state.preview);
         crate::theme::install(
             window,
             &cfg,
@@ -1553,6 +1753,7 @@ pub fn install(window: &MainWindow, state: AppState) {
                 })
             },
             show_notice,
+            move |palette, custom| preview::paint_floating(&previews, palette, custom),
         );
         // A restored session names the workspace it was on, which may impose a
         // theme of its own. Neither of the paths that normally apply one runs
@@ -1572,6 +1773,8 @@ pub fn install(window: &MainWindow, state: AppState) {
     window.set_tab_tooltip_enabled(cfg.tab_path_tooltip);
     window.set_grid_name_tooltip_enabled(cfg.grid_name_tooltip);
     window.set_search_path_tooltip_enabled(cfg.search_path_tooltip);
+    push_double_click_ui(window, &cfg);
+    window.set_reorder_enables_manual(cfg.reorder_enables_manual_order);
     window.set_ws_panel_save_index(cfg.panel_save_policy().index());
     window.set_ws_shortcut_save_index(cfg.workspace_shortcut_save.index());
     // Hybrid Previews mode: single-icon types stay compact.
@@ -1589,6 +1792,7 @@ pub fn install(window: &MainWindow, state: AppState) {
     window.set_sidebar_width(cfg.sidebar_width.max(140) as f32);
     push_sidebar_sections_ui(window, &state);
     refresh_sidebar(window, &state);
+    sidebar_hidden::install(window, &state);
     // The Slint chevrons immediately update the live workspace state.
     // The title then re-reads the single dirty source; the Workspaces panel
     // already resynchronizes each time it opens via `ws-refresh`.
@@ -1772,7 +1976,30 @@ pub fn install(window: &MainWindow, state: AppState) {
                 #[cfg(windows)]
                 crate::winportable::request_refresh();
                 refresh_sidebar(&w, &st);
+                sidebar_tree::refresh_visible(&w, &st);
                 recovery::request_favorites(&w, &st);
+            }
+        });
+    }
+    // Chevron of a place or of one of its unfolded subfolders.
+    {
+        let st = state.clone();
+        let weak = window.as_weak();
+        window.on_sidebar_place_toggle(
+            move |section: i32, root: SharedString, path: SharedString| {
+                if let Some(w) = weak.upgrade() {
+                    sidebar_tree::toggle(&w, &st, section, root.as_str(), path.as_str());
+                }
+            },
+        );
+    }
+    // Subfolder listings coming back from their worker threads.
+    {
+        let st = state.clone();
+        let weak = window.as_weak();
+        window.on_sidebar_tree_drain(move || {
+            if let Some(w) = weak.upgrade() {
+                sidebar_tree::drain(&w, &st);
             }
         });
     }
@@ -1984,6 +2211,9 @@ pub fn install(window: &MainWindow, state: AppState) {
         // reading costs a `statvfs` per volume.
         let space_beat = Cell::new(0u32);
         let space_sig = Cell::new(drives_space_signature(state.snapshot_config().language));
+        // The files the shortcuts are read from, edited by the desktop or by
+        // another file manager. A few `stat` calls, so every beat can afford it.
+        let shortcuts_sig = Cell::new(favnyr_core::places::shortcuts_signature());
         window.on_poll_drives(move || {
             let Some(w) = weak.upgrade() else { return };
             // Plug and unplug now arrive as a device-change message, so the
@@ -2005,6 +2235,11 @@ pub fn install(window: &MainWindow, state: AppState) {
                 sig.set(cur);
                 stale = true;
                 recovery::request_favorites(&w, &st);
+            }
+            let cur_shortcuts = favnyr_core::places::shortcuts_signature();
+            if cur_shortcuts != shortcuts_sig.get() {
+                shortcuts_sig.set(cur_shortcuts);
+                stale = true;
             }
             // One beat in eight of the 1.5 s poll, so roughly every 12 s.
             let beat = space_beat.get().wrapping_add(1);
@@ -2120,6 +2355,49 @@ pub fn install(window: &MainWindow, state: AppState) {
             warn!(error = %err, "copy path failed");
         }
     });
+    // The remaining actions of a Shortcuts entry. Each takes its folder as an
+    // argument: there is no selection to read outside a view, and the active
+    // view may well be showing something else.
+    window.on_place_copy_name(move |path: SharedString| {
+        let name = Path::new(path.as_str())
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            // A filesystem root has no name of its own; its path says it all.
+            .unwrap_or_else(|| path.to_string());
+        if let Err(err) = crate::actions::copy_to_clipboard(&name) {
+            warn!(error = %err, "copy name failed");
+        }
+    });
+    window.on_place_open_parent(move |path: SharedString| {
+        let target = PathBuf::from(path.as_str());
+        if let Err(err) = actions::open_parent(&target) {
+            error!(error = %err, path = %target.display(), "open_parent failed");
+        }
+    });
+    {
+        let st = state.clone();
+        let weak = window.as_weak();
+        window.on_place_properties(move |path: SharedString| {
+            let Some(w) = weak.upgrade() else { return };
+            open_properties_for(&w, &st, &PathBuf::from(path.as_str()));
+        });
+    }
+    {
+        let st = state.clone();
+        let weak = window.as_weak();
+        window.on_place_open_new_pane(move |path: SharedString, orientation: i32| {
+            let Some(w) = weak.upgrade() else { return };
+            // Same resolver as the sidebar's other navigations: a shortcut whose
+            // folder disappeared since the last scan opens nothing.
+            let Some(target) = resolve_sidebar_place_dir(path.as_str()) else {
+                return;
+            };
+            let panel = *st.active_panel.borrow();
+            // Same zones as the folder entry of the view's own menu.
+            let zone = if orientation == 1 { 5 } else { 3 };
+            open_directory_at_drop(&w, &st, target, panel as i32, -1, zone, "");
+        });
+    }
     {
         let st = state.clone();
         let weak = window.as_weak();
@@ -2190,14 +2468,28 @@ pub fn install(window: &MainWindow, state: AppState) {
                     };
                     stored
                         .and_then(|path| resolve_fav_dir(&w, &path, st.snapshot_config().language))
-                } else if matches!(kind, 0 | 1 | 2 | 4) {
-                    resolve_sidebar_place_dir(source.as_str())
                 } else {
-                    None
+                    dragged_place_dir(source.as_str(), kind)
                 };
                 let Some(target) = target else { return };
 
                 open_directory_at_drop(&w, &st, target, panel, gap, zone, &group);
+            },
+        );
+    }
+    // Drop a place of the side panel (drive, shortcut, network folder) on the
+    // favorites: it is bookmarked in the hovered container, or at the root,
+    // exactly as a tab dropped there.
+    {
+        let st = state.clone();
+        let weak = window.as_weak();
+        window.on_place_to_favorite(
+            move |path: SharedString, kind: i32, container: SharedString| {
+                let Some(w) = weak.upgrade() else { return };
+                let Some(target) = dragged_place_dir(path.as_str(), kind) else {
+                    return;
+                };
+                add_paths_to_favorite(&w, &st, &[target], &container);
             },
         );
     }
@@ -2350,7 +2642,19 @@ pub fn install(window: &MainWindow, state: AppState) {
                 let panels = st.panels.borrow();
                 panels
                     .get(panel as usize)
-                    .map(|p| p.tabs.tabs.iter().map(|t| t.current_path.clone()).collect())
+                    // A preview tab stands for its file, not for the folder
+                    // its origin tab already saves.
+                    .map(|p| {
+                        p.tabs
+                            .tabs
+                            .iter()
+                            .map(|t| {
+                                t.preview_file
+                                    .clone()
+                                    .unwrap_or_else(|| t.current_path.clone())
+                            })
+                            .collect()
+                    })
                     .unwrap_or_default()
             };
             open_fav_save_popup(&w, &st, paths);
@@ -2860,6 +3164,7 @@ pub fn install(window: &MainWindow, state: AppState) {
             // language behind ("you have to change it twice").
             st.persist_config(|c| c.language = lang);
             apply_language(&w, lang);
+            preview::apply_floating_language(&w, &st, lang);
             // Footer, sizes, ages and column labels all depend on the
             // language, and they are baked into every view's rows — not just
             // the active one. Refreshing a single panel left the others
@@ -2899,20 +3204,12 @@ pub fn install(window: &MainWindow, state: AppState) {
             apply_ui_scale(&w, &st, factor);
         });
     }
-    // Zoom picker: labels (language-independent) + index from the
-    // config, then DEFERRED application — the window only has its real OS scale
-    // once realized, not during this setup (before `run()`).
+    // Zoom picker: labels (language-independent) + index from the config.
+    // The native window event hook applies it once the real OS scale is known.
     {
         let ui_scale = state.config.borrow().ui_scale;
         window.set_ui_scale_labels(ModelRc::new(VecModel::from(ui_scale_labels())));
         window.set_ui_scale_index(ui_scale_nearest_index(ui_scale));
-        let st = state.clone();
-        let weak = window.as_weak();
-        slint::Timer::single_shot(std::time::Duration::from_millis(50), move || {
-            if let Some(w) = weak.upgrade() {
-                apply_ui_scale(&w, &st, ui_scale);
-            }
-        });
     }
     // Optional Linux tools are detected only when their expandable settings
     // card opens, and again on explicit request.
@@ -3020,6 +3317,9 @@ pub fn install(window: &MainWindow, state: AppState) {
         });
     }
 
+    #[cfg(all(target_os = "linux", feature = "xdg-portal-filechooser-backend"))]
+    crate::filechooser::integration::attach(window);
+
     // DEFAULT tab bar position (settings) -----
     // Only applies to views created "from scratch" (new workspace /
     // reset); existing views keep their PER-VIEW setting.
@@ -3061,6 +3361,22 @@ pub fn install(window: &MainWindow, state: AppState) {
             st.persist_config(|c| c.default_show_hidden = on);
         });
     }
+    {
+        let st = state.clone();
+        let weak = window.as_weak();
+        window.on_restore_window_position_changed(move |enabled| {
+            st.persist_config(|config| config.restore_window_position = enabled);
+            if enabled && let Some(window) = weak.upgrade() {
+                st.window_placement.capture(&window);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        window.on_restore_window_monitor_changed(move |enabled| {
+            st.persist_config(|config| config.restore_window_monitor = enabled);
+        });
+    }
     // Tooltip preferences are persisted independently.
     {
         let st = state.clone();
@@ -3069,6 +3385,7 @@ pub fn install(window: &MainWindow, state: AppState) {
             st.persist_config(|c| c.tab_path_tooltip = on);
         });
     }
+    // The panel is rebuilt so its rows lose or regain their subfolders at once.
     {
         let st = state.clone();
         window.on_grid_name_tooltip_changed(move |on: bool| {
@@ -3081,6 +3398,40 @@ pub fn install(window: &MainWindow, state: AppState) {
         window.on_search_path_tooltip_changed(move |on: bool| {
             info!(on, "search path tooltip toggled");
             st.persist_config(|c| c.search_path_tooltip = on);
+        });
+    }
+    // Read by the views to offer the reorder, and by the bridge at the drop.
+    {
+        let st = state.clone();
+        window.on_reorder_enables_manual_changed(move |on: bool| {
+            info!(on, "reorder switches folders to manual order toggled");
+            st.persist_config(|c| c.reorder_enables_manual_order = on);
+        });
+    }
+    // Both double-click gestures report their whole state, so one handler
+    // covers the switch and the list of each.
+    {
+        let st = state.clone();
+        let weak = window.as_weak();
+        window.on_double_click_setting_changed(move |gutter, enabled, index| {
+            let Some(w) = weak.upgrade() else { return };
+            let Some(action) = usize::try_from(index)
+                .ok()
+                .and_then(|index| shortcuts::DOUBLE_CLICK_ACTIONS.get(index))
+            else {
+                return;
+            };
+            info!(gutter, enabled, action, "double-click gesture changed");
+            st.persist_config(|c| {
+                if gutter {
+                    c.gutter_double_click = enabled;
+                    c.gutter_double_click_action = (*action).to_string();
+                } else {
+                    c.empty_double_click = enabled;
+                    c.empty_double_click_action = (*action).to_string();
+                }
+            });
+            push_double_click_ui(&w, &st.snapshot_config());
         });
     }
     // Manual loading and numbered shortcuts have independent save policies.
@@ -3141,12 +3492,21 @@ pub fn install(window: &MainWindow, state: AppState) {
         let weak = window.as_weak();
         window.on_navigate_to(move |path: SharedString| {
             let Some(w) = weak.upgrade() else { return };
+            // An address whose scheme names another world is not navigated to:
+            // the view says so and offers the desktop, which does know how to
+            // reach it. Tested before expansion, since none of the shorthands
+            // below applies to one.
+            if let Some(scheme) = favnyr_core::address::foreign_uri_scheme(path.as_str()) {
+                info!(scheme, "address offered to the desktop instead of browsed");
+                show_foreign_uri(&w, &st, path.as_str());
+                return;
+            }
             // `~` for the home folder, and the environment variables written
             // the way this platform writes them. The rule lives in the core,
             // where it is testable without a window; an address that expands to
             // nothing reaches the check below unchanged and gets the usual
             // "not listable" answer.
-            let p = rfs::expand_typed_path(&path);
+            let p = rfs::expand_typed_folder_path(&path);
             // NEVER pre-test a network path on the UI thread: `is_dir`
             // can block on SMB for several seconds. The listing worker
             // will decide and prompt for credentials if needed.
@@ -3178,6 +3538,29 @@ pub fn install(window: &MainWindow, state: AppState) {
             }
         });
     }
+    // Hands the refused address to whatever the desktop registered for its
+    // scheme. The message goes once the desktop has taken it: the view has
+    // nothing left to say, and its folder is still what it should show.
+    {
+        let st = state.clone();
+        let weak = window.as_weak();
+        window.on_open_foreign_uri(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let uri = w.get_foreign_uri();
+            if uri.is_empty() {
+                return;
+            }
+            match actions::open_uri(uri.as_str()) {
+                Ok(()) => clear_foreign_uri(&w),
+                Err(error) => {
+                    error!(error = %error, "the desktop refused the address");
+                    let lang = st.config.borrow().language;
+                    notice(&w, i18n::tr(lang, "op_reason_system"), NoticeKind::Error);
+                }
+            }
+        });
+    }
+
     // The URL menu's "Copy" and "Paste" are handled entirely in the interface,
     // by the field itself. Driving them from here meant working on the whole
     // text: copying took the current path whatever was selected, and pasting
@@ -3284,10 +3667,8 @@ pub fn install(window: &MainWindow, state: AppState) {
         window.on_rubber_band_update(move |x1, y1, x2, y2| {
             let model = st.active_rows_model();
             let (lo, hi) = row_band_for_content_range(&model, y1, y2);
-            let grid = st.panels.borrow()[*st.active_panel.borrow()]
-                .item_grid
-                .get();
-            let selection = grid.map(|layout| layout.selection(model.row_count(), x1, y1, x2, y2));
+            let grid = st.panels.borrow()[*st.active_panel.borrow()].sectioned_grid();
+            let selection = grid.map(|grid| grid.selection(model.row_count(), x1, y1, x2, y2));
             // Combine the band with the base captured at drag start, depending on
             // the mode (replace / add Shift / subtract Ctrl). Empty band (hi < lo):
             // lo > hi → no row is "in_band" → base kept (add/sub) or everything
@@ -3392,14 +3773,12 @@ pub fn install(window: &MainWindow, state: AppState) {
                 (b.tabs[a].cursor, b.tabs[a].selection_anchor)
             });
             let base = if cur < 0 { 0 } else { cur.min(n - 1) };
-            let grid = st.panels.borrow()[*st.active_panel.borrow()]
-                .item_grid
-                .get();
-            let new_cursor = if let Some(layout) = grid {
+            let grid = st.panels.borrow()[*st.active_panel.borrow()].sectioned_grid();
+            let new_cursor = if let Some(grid) = grid {
                 if cur < 0 && kind != 3 {
                     0
                 } else {
-                    layout.move_cursor(n as usize, base as usize, kind) as i32
+                    grid.move_cursor(n as usize, base as usize, kind) as i32
                 }
             } else {
                 match kind {
@@ -3431,6 +3810,7 @@ pub fn install(window: &MainWindow, state: AppState) {
                 b.tabs[a].cursor = new_cursor;
                 b.tabs[a].scroll_gen += 1; // triggers the scroll-into-view on the Slint side
             });
+            preview::selection_changed(&w, &st);
             update_panels_ui(&w, &st);
         });
     }
@@ -3494,8 +3874,13 @@ pub fn install(window: &MainWindow, state: AppState) {
             w.set_ctx_selection_is_file(is_file);
             // A single item (file OR folder) → "Create a shortcut" is offered.
             w.set_ctx_selection_single(sel.len() == 1);
+            // The "new tab" entry turns plural once the selection points at
+            // several folders. Files picked together in one folder still name
+            // that one folder, hence the shared rule rather than a count.
+            w.set_ctx_new_tab_many(new_tab_targets(&st, &sel).len() > 1);
             let can_reveal_result = search::reveal_target(&st, &sel).is_some();
             w.set_ctx_can_reveal_result(can_reveal_result);
+            w.set_ctx_preview_linked(preview::linked_preview(&st).is_some());
             // A folder (or folder shortcut) as the primary item → "Open with" is
             // hidden (it hands a file to an application; a folder is opened by
             // navigating into it).
@@ -3525,6 +3910,7 @@ pub fn install(window: &MainWindow, state: AppState) {
                 openers::CTX_FILE
             };
             push_ctx_custom_entries(&w, &st, bit, &sel);
+            terminals::push_menu_entries(&w, &st);
             w.set_ctx_custom_bg(false);
             // Windows SHELL context menu for the selection.
             refresh_shell_menu(&w, &st, &sel);
@@ -3704,23 +4090,16 @@ pub fn install(window: &MainWindow, state: AppState) {
             open_file_default(&w, &st, &paths);
         });
     }
-    // Open in a new tab (of the ACTIVE panel). The selected folder
-    // opens in a new tab; for a file, it's its parent folder.
+    // Open in new tab(s), in the ACTIVE panel. Every targeted item names a
+    // folder of its own, so a selection of folders opens a tab each, in the
+    // order they appear in the view.
     {
         let st = state.clone();
         let weak = window.as_weak();
         window.on_action_open_new_tab(move || {
             let Some(w) = weak.upgrade() else { return };
-            let paths = selected_paths(&st);
-            let target = match paths.first() {
-                Some(p) => directory_target(p).unwrap_or_else(|| {
-                    p.parent()
-                        .map(|pp| pp.to_path_buf())
-                        .unwrap_or_else(|| st.current_path())
-                }),
-                None => st.current_path(),
-            };
-            open_dir_in_new_tab(&w, &st, &target);
+            let targets = new_tab_targets(&st, &selected_paths(&st));
+            open_dirs_in_new_tabs(&w, &st, &targets);
         });
     }
     {
@@ -3774,23 +4153,6 @@ pub fn install(window: &MainWindow, state: AppState) {
             let Some(first) = paths.first() else { return };
             if let Err(err) = actions::open_elevated(first) {
                 error!(error = %err, path = %first.display(), "open as admin failed");
-            }
-        });
-    }
-    // "Open with…": the OS's native picker (Windows only; the menu
-    // entry is hidden elsewhere via `platform-windows`).
-    {
-        let st = state.clone();
-        let weak = window.as_weak();
-        window.on_action_open_with(move || {
-            let paths = selected_paths(&st);
-            let Some(first) = paths.first() else { return };
-            if let Err(err) = actions::open_with(first) {
-                error!(error = %err, path = %first.display(), "open with failed");
-            } else if let Some(w) = weak.upgrade() {
-                // The native dialog doesn't reveal the chosen app → we offer to
-                // register it afterwards via a non-blocking toast.
-                w.set_ow_promote_visible(true);
             }
         });
     }
@@ -3908,16 +4270,6 @@ pub fn install(window: &MainWindow, state: AppState) {
             }
         });
     }
-    // Promotion toast accepted → blank popup (the user points to the exe).
-    {
-        let st = state.clone();
-        let weak = window.as_weak();
-        window.on_ow_promote_accept(move || {
-            if let Some(w) = weak.upgrade() {
-                open_ow_create(&w, &st, "", "");
-            }
-        });
-    }
     // Editing an existing opener.
     {
         let st = state.clone();
@@ -3934,6 +4286,7 @@ pub fn install(window: &MainWindow, state: AppState) {
                 w.set_ow_popup_is_store(op.assoc.is_some());
                 w.set_ow_popup_args(join_args(&op.args).into());
                 w.set_ow_popup_default_ext(op.default_exts.join(", ").into());
+                w.set_ow_popup_default_no_ext(op.default_no_ext);
                 // Learned/manual extensions → offered in "Open with".
                 w.set_ow_popup_used_ext(op.used_exts.join(", ").into());
                 w.set_ow_popup_elevated(op.elevated); // "run as admin"
@@ -3948,7 +4301,6 @@ pub fn install(window: &MainWindow, state: AppState) {
                 });
                 w.set_ow_popup_ctx_dir(op.ctx_menu & openers::CTX_DIR != 0);
                 w.set_ow_popup_ctx_bg(op.ctx_menu & openers::CTX_BACKGROUND != 0);
-                w.set_ow_popup_add(true);
                 w.set_ow_popup_open(true);
                 w.set_ow_popup_focus_armed(true);
             }
@@ -4015,7 +4367,7 @@ pub fn install(window: &MainWindow, state: AppState) {
             }
         });
     }
-    // Popup submission: saves (checkbox checked) OR launches one-shot.
+    // Popup submission: updates the edited command, or saves a new one.
     {
         let st = state.clone();
         let weak = window.as_weak();
@@ -4026,6 +4378,7 @@ pub fn install(window: &MainWindow, state: AppState) {
             let program = w.get_ow_popup_program().to_string();
             let args = split_args(&w.get_ow_popup_args());
             let exts = parse_exts(&w.get_ow_popup_default_ext());
+            let no_ext = w.get_ow_popup_default_no_ext();
             // "Compatible" extensions (used_exts) edited by hand → the opener
             // is listed in the "Open with" flyout for these.
             let used = parse_exts(&w.get_ow_popup_used_ext());
@@ -4057,50 +4410,25 @@ pub fn install(window: &MainWindow, state: AppState) {
                     .borrow_mut()
                     .set_archive_dialog(&id, archive_dialog);
                 apply_default_exts(&st, &id, &exts);
+                st.openers.borrow_mut().set_default_no_ext(&id, no_ext);
                 st.openers.borrow_mut().set_used_exts(&id, &used);
                 st.openers.borrow_mut().set_elevated(&id, elevated);
                 st.openers.borrow_mut().set_ctx_menu(&id, ctx_mask);
                 st.openers.borrow_mut().set_ctx_exts(&id, &ctx_exts);
                 save_openers(&st);
-            } else if w.get_ow_popup_add() {
+            } else {
                 let new_id = st.openers.borrow_mut().add(&label, &program, args);
                 st.openers.borrow_mut().set_icon(&new_id, icon);
                 st.openers
                     .borrow_mut()
                     .set_archive_dialog(&new_id, archive_dialog);
                 apply_default_exts(&st, &new_id, &exts);
+                st.openers.borrow_mut().set_default_no_ext(&new_id, no_ext);
                 st.openers.borrow_mut().set_used_exts(&new_id, &used);
                 st.openers.borrow_mut().set_elevated(&new_id, elevated);
                 st.openers.borrow_mut().set_ctx_menu(&new_id, ctx_mask);
                 st.openers.borrow_mut().set_ctx_exts(&new_id, &ctx_exts);
                 save_openers(&st);
-            } else {
-                // One-shot: temporary opener, launched on the selection, not saved.
-                let temp = openers::Opener {
-                    id: String::new(),
-                    label,
-                    program,
-                    assoc: None,
-                    icon: openers::OpenerIcon::from_i32(w.get_ow_popup_icon_kind()),
-                    archive_dialog,
-                    args,
-                    default_exts: Vec::new(),
-                    used_exts: Vec::new(),
-                    use_count: 0,
-                    last_used: 0,
-                    elevated,
-                    ctx_menu: 0,
-                    ctx_exts: Vec::new(),
-                };
-                if let Err(err) = archive::run_opener(&w, &st, &temp, &selected_paths(&st)) {
-                    error!(error = %err, "one-shot opener failed");
-                    notice(
-                        &w,
-                        i18n::tr(st.config.borrow().language, "ow_run_failed")
-                            .replace("{name}", &temp.label),
-                        NoticeKind::Error,
-                    );
-                }
             }
             push_openers_ui(&w, &st);
         });
@@ -4119,71 +4447,14 @@ pub fn install(window: &MainWindow, state: AppState) {
             }
         });
     }
-    {
-        let st = state.clone();
-        window.on_action_open_terminal(move || {
-            let paths = selected_paths(&st);
-            // Selection present → take the first path; otherwise → cwd.
-            // `open_terminal` handles the path-or-parent mapping internally.
-            let target = paths.first().cloned().unwrap_or_else(|| st.current_path());
-            let preferred = st.snapshot_config().terminal;
-            if let Err(err) = actions::open_terminal(&target, &preferred) {
-                error!(error = %err, "open_terminal failed");
-            }
-        });
-    }
-    {
-        let st = state.clone();
-        let weak = window.as_weak();
-        window.on_refresh_terminals(move || {
-            let Some(w) = weak.upgrade() else { return };
-            refresh_terminals(&w, &st);
-        });
-    }
-    {
-        let st = state.clone();
-        let weak = window.as_weak();
-        window.on_terminal_changed(move |index: i32| {
-            let Some(w) = weak.upgrade() else { return };
-            let config = st.snapshot_config();
-            let rows = terminal_rows(
-                &actions::detected_terminals(),
-                &config.terminal,
-                config.language,
-            );
-            match rows
-                .into_iter()
-                .nth(index.max(0) as usize)
-                .map(|(_, row)| row)
-            {
-                Some(TerminalRow::Choose(program)) => {
-                    info!(terminal = %program, "terminal preference changed");
-                    st.persist_config(|c| c.terminal = program);
-                }
-                Some(TerminalRow::Browse) => {
-                    // A terminal installed outside the places the list looks,
-                    // which on Windows is where most of them are.
-                    if let Some(program) = openwith::browse_for_exe(config.language) {
-                        info!(terminal = %program, "terminal chosen by browsing for it");
-                        st.persist_config(|c| c.terminal = program);
-                    }
-                }
-                None => {}
-            }
-            // Rebuilt in every case: a dismissed picker leaves the list
-            // showing a row that stands for nothing.
-            refresh_terminals(&w, &st);
-        });
-    }
-    // Built once here so the row the settings hold is shown before the list
-    // has ever been opened.
-    refresh_terminals(window, &state);
+    terminals::install(window, &state);
 
     // ext: Copy path / Copy name -----
     {
         let st = state.clone();
         window.on_action_copy_path(move || {
-            let paths = selected_paths(&st);
+            // The previewed file in a preview, the selection otherwise.
+            let paths = preview::subject_paths(&st);
             // If several are selected, join them with a newline.
             let text = if paths.is_empty() {
                 st.current_path().display().to_string()
@@ -4204,7 +4475,7 @@ pub fn install(window: &MainWindow, state: AppState) {
     {
         let st = state.clone();
         window.on_action_copy_name(move || {
-            let paths = selected_paths(&st);
+            let paths = preview::subject_paths(&st);
             let text = if paths.is_empty() {
                 // No selection → name of the current folder.
                 st.current_path()
@@ -4239,18 +4510,19 @@ pub fn install(window: &MainWindow, state: AppState) {
             if weak.upgrade().is_none() {
                 return;
             }
-            let paths = selected_paths(&st);
+            let paths = preview::subject_paths(&st);
             if paths.is_empty() {
                 return;
             }
             // OS clipboard (Explorer / Wayland compositor) — best-effort.
-            if let Err(err) = clipboard::write_files(&paths, false) {
-                debug!(error = %err, "clipboard write (copy) failed");
-            }
+            let shared = clipboard::write_files(&paths, false)
+                .inspect_err(|err| debug!(error = %err, "clipboard write (copy) failed"))
+                .is_ok();
             {
                 let mut clip = st.clipboard.borrow_mut();
                 clip.paths = paths;
                 clip.op = Some(ClipOp::Copy);
+                clip.shared = shared;
             }
             clear_cut_marks(&st.active_rows_model());
             info!(count = ?st.clipboard.borrow_mut().paths.len(), "copy");
@@ -4265,18 +4537,19 @@ pub fn install(window: &MainWindow, state: AppState) {
             if weak.upgrade().is_none() {
                 return;
             }
-            let paths = selected_paths(&st);
+            let paths = preview::subject_paths(&st);
             if paths.is_empty() {
                 return;
             }
             // OS clipboard (Explorer / Wayland) — "cut" = move.
-            if let Err(err) = clipboard::write_files(&paths, true) {
-                debug!(error = %err, "clipboard write (cut) failed");
-            }
+            let shared = clipboard::write_files(&paths, true)
+                .inspect_err(|err| debug!(error = %err, "clipboard write (cut) failed"))
+                .is_ok();
             {
                 let mut clip = st.clipboard.borrow_mut();
                 clip.paths = paths.clone();
                 clip.op = Some(ClipOp::Cut);
+                clip.shared = shared;
             }
             let cut_paths = paths.iter().cloned().collect();
             apply_cut_marks(&st.active_rows_model(), &cut_paths);
@@ -4305,8 +4578,22 @@ pub fn install(window: &MainWindow, state: AppState) {
             let (paths, op) = match clipboard::read_files() {
                 Some((paths, cut)) => (paths, Some(if cut { ClipOp::Cut } else { ClipOp::Copy })),
                 None => {
-                    let clip = st.clipboard.borrow();
-                    (clip.paths.clone(), clip.op)
+                    let (paths, op, shared) = {
+                        let clip = st.clipboard.borrow();
+                        (clip.paths.clone(), clip.op, clip.shared)
+                    };
+                    // Text pasted into a folder becomes a new file. It wins
+                    // over files this window copied only when the system
+                    // clipboard had them and has been given something else
+                    // since. Where it never had them, nothing tells which
+                    // came last, so the files keep their priority.
+                    if (op.is_none() || paths.is_empty() || shared)
+                        && let Some(text) = actions::clipboard_text()
+                    {
+                        offer_text_file(&w, &st, &cur, text);
+                        return;
+                    }
+                    (paths, op)
                 }
             };
             let Some(op) = op else { return };
@@ -4342,98 +4629,35 @@ pub fn install(window: &MainWindow, state: AppState) {
             w.set_paste_conflict_name_taken(paste_name_invalid(&st, &name));
         });
     }
-    // Confirms the name for the current conflict, then moves to the next one.
+    // Answers the current conflict: merge or replace, keep both under the
+    // typed name, or skip; and, when asked, the conflicts left the same way.
     {
         let st = state.clone();
         let weak = window.as_weak();
-        window.on_paste_conflict_confirm(move |name: SharedString| {
-            let Some(w) = weak.upgrade() else { return };
-            let name = name.to_string();
-            if paste_name_invalid(&st, &name) {
-                // Safeguard: name taken/invalid → we don't close, we flag it again.
-                w.set_paste_conflict_name_taken(true);
-                return;
-            }
-            {
-                let mut guard = st.paste_job.borrow_mut();
-                if let Some(job) = guard.as_mut()
-                    && let Some(src) = job.current.take()
+        window.on_paste_conflict_resolve(
+            move |choice: i32, name: SharedString, apply_to_rest: bool| {
+                let Some(w) = weak.upgrade() else { return };
+                let choice = ConflictChoice::from_ui(choice);
+                let name = name.to_string();
+                if choice == ConflictChoice::KeepBoth && paste_name_invalid(&st, &name) {
+                    // Safeguard: name taken/invalid → we don't close, we flag it again.
+                    w.set_paste_conflict_name_taken(true);
+                    return;
+                }
                 {
-                    // Rename → free target (no overwrite).
-                    job.resolved.push((src, job.dst_dir.join(&name), false));
-                }
-            }
-            advance_paste(&w, &st);
-        });
-    }
-    // Skips the current conflicting item.
-    {
-        let st = state.clone();
-        let weak = window.as_weak();
-        window.on_paste_conflict_skip(move || {
-            let Some(w) = weak.upgrade() else { return };
-            {
-                let mut guard = st.paste_job.borrow_mut();
-                if let Some(job) = guard.as_mut() {
-                    job.current = None;
-                }
-            }
-            advance_paste(&w, &st);
-        });
-    }
-    // Replaces (overwrites) the CURRENT conflicting item, then moves to the next.
-    {
-        let st = state.clone();
-        let weak = window.as_weak();
-        window.on_paste_conflict_replace(move || {
-            let Some(w) = weak.upgrade() else { return };
-            {
-                let mut guard = st.paste_job.borrow_mut();
-                if let Some(job) = guard.as_mut()
-                    && let Some(src) = job.current.take()
-                {
-                    resolve_replace(job, src);
-                }
-            }
-            advance_paste(&w, &st);
-        });
-    }
-    // Replaces (overwrites) the current item AND ALL remaining conflicts, then
-    // executes.
-    {
-        let st = state.clone();
-        let weak = window.as_weak();
-        window.on_paste_conflict_replace_all(move || {
-            let Some(w) = weak.upgrade() else { return };
-            {
-                let mut guard = st.paste_job.borrow_mut();
-                if let Some(job) = guard.as_mut() {
-                    if let Some(src) = job.current.take() {
-                        resolve_replace(job, src);
-                    }
-                    while let Some(src) = job.pending.pop_front() {
-                        resolve_replace(job, src);
+                    let mut guard = st.paste_job.borrow_mut();
+                    if let Some(job) = guard.as_mut()
+                        && let Some(src) = job.current.take()
+                    {
+                        resolve_conflict(&st, job, src, choice, Some(name));
+                        if apply_to_rest {
+                            job.apply_to_rest = Some(choice);
+                        }
                     }
                 }
-            }
-            advance_paste(&w, &st);
-        });
-    }
-    // Skips the current item AND ALL remaining conflicts, then executes.
-    {
-        let st = state.clone();
-        let weak = window.as_weak();
-        window.on_paste_conflict_skip_all(move || {
-            let Some(w) = weak.upgrade() else { return };
-            {
-                let mut guard = st.paste_job.borrow_mut();
-                if let Some(job) = guard.as_mut() {
-                    job.current = None;
-                    job.pending.clear();
-                }
-            }
-            advance_paste(&w, &st);
-        });
+                advance_paste(&w, &st);
+            },
+        );
     }
     // Cancels the whole paste operation (nothing has been executed yet).
     {
@@ -4489,11 +4713,12 @@ pub fn install(window: &MainWindow, state: AppState) {
             if let Some(insertion) = handle.manual_insertion.as_ref() {
                 apply_manual_order_insertion(&st, insertion, &completed_targets);
             }
-            // The item to highlight is handed to the upcoming re-listing: the row
-            // only exists once the views have been re-read. Operations complete
-            // independently, so the last one to finish is the one highlighted.
-            if let Some(target) = handle.pending_focus {
-                *st.focus_after_refresh.borrow_mut() = Some(target);
+            // The items to highlight are handed to the upcoming re-listing: the
+            // rows only exist once the views have been re-read. Operations
+            // complete independently, so the last one to finish is the one
+            // highlighted.
+            if !handle.pending_focus.is_empty() {
+                *st.focus_after_refresh.borrow_mut() = handle.pending_focus;
             }
             invalidate_thumbnail_paths(&st, &handle.thumbnail_invalidations);
             // The worker no longer needs its sources. Remove any virtual-file
@@ -4514,14 +4739,14 @@ pub fn install(window: &MainWindow, state: AppState) {
             if paths.is_empty() {
                 return;
             }
-            let pairs: Vec<(PathBuf, PathBuf, bool)> = paths
+            let pairs: Vec<(PathBuf, PathBuf, Placement)> = paths
                 .iter()
                 .cloned()
                 .zip(plan_unique_targets(&paths, |p| target_taken(&st, p)))
-                .map(|(src, dst)| (src, dst, false))
+                .map(|(src, dst)| (src, dst, Placement::Free))
                 .collect();
             let lang = st.snapshot_config().language;
-            start_heavy_op(&w, &st, Heavy::Copy(pairs), lang, None, None, None);
+            start_heavy_op(&w, &st, Heavy::Copy(pairs), lang, Vec::new(), None, None);
         });
     }
 
@@ -4533,6 +4758,16 @@ pub fn install(window: &MainWindow, state: AppState) {
         let weak = window.as_weak();
         window.on_action_rename(move || {
             let Some(w) = weak.upgrade() else { return };
+            // In a preview, the file it shows.
+            if let Some(file) = st.with_tabs(|book| book.active_preview().map(Path::to_path_buf)) {
+                let name: SharedString = file
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+                    .into();
+                open_rename_popup(&w, &st, file, name, false);
+                return;
+            }
             let paths = selected_paths(&st);
             if paths.len() > 1 {
                 bulk_rename::open(&w, &st, paths);
@@ -4545,15 +4780,7 @@ pub fn install(window: &MainWindow, state: AppState) {
             let Some(row) = rows.row_data(idx) else {
                 return;
             };
-            let source = row_path(&row);
-            *st.rename_source.borrow_mut() = Some(source);
-            w.set_rename_current_name(row.name.clone());
-            w.set_rename_current_is_dir(row.is_dir);
-            w.set_rename_conflict(false); // current name == itself → no conflict
-            w.set_rename_replace_available(false);
-            w.set_rename_name_error(SharedString::new());
-            w.set_rename_new_name(row.name);
-            w.set_rename_popup_open(true);
+            open_rename_popup(&w, &st, row_path(&row), row.name, row.is_dir);
         });
     }
     // Live check of the rename conflict (same spirit as paste).
@@ -4740,8 +4967,8 @@ pub fn install(window: &MainWindow, state: AppState) {
     // displayed on both sides and a drop into a descendant.
     {
         let st = state.clone();
-        window.on_file_drop_target_invalid(move |src_panel, target_panel, row| {
-            file_drop_target_invalid(&st, src_panel, target_panel, row)
+        window.on_file_drop_target_invalid(move |src_panel, target_panel, row, tab| {
+            file_drop_target_invalid(&st, src_panel, target_panel, row, tab)
         });
     }
     {
@@ -4815,7 +5042,7 @@ pub fn install(window: &MainWindow, state: AppState) {
                             &st,
                             Heavy::NativeMoveCleanup(outcome.cleanup),
                             lang,
-                            None,
+                            Vec::new(),
                             None,
                             None,
                         );
@@ -4844,8 +5071,9 @@ pub fn install(window: &MainWindow, state: AppState) {
             let Some(w) = weak.upgrade() else { return false };
             let target = w.get_file_drop_target_panel().max(0) as usize;
             let row = w.get_file_drop_target_row();
+            let tab = w.get_file_drop_target_tab();
             let src = w.get_file_drop_src_panel();
-            if file_drop_target_invalid(&st, src, target as i32, row) {
+            if file_drop_target_invalid(&st, src, target as i32, row, tab) {
                 *st.pending_file_drop.borrow_mut() = None;
                 return true;
             }
@@ -4859,7 +5087,8 @@ pub fn install(window: &MainWindow, state: AppState) {
                 return false;
             }
 
-            if row >= 0
+            if tab < 0
+                && row >= 0
                 && let Some(exe) = panel_path_at_row(&st, target, row as usize)
                 && is_drop_runnable(&exe)
             {
@@ -4879,7 +5108,9 @@ pub fn install(window: &MainWindow, state: AppState) {
                 }
             }
 
-            let destination = if row >= 0 {
+            let destination = if tab >= 0 {
+                panel_tab_dir(&st, target, tab as usize).unwrap_or_default()
+            } else if row >= 0 {
                 panel_folder_at_row(&st, target, row as usize)
                     .unwrap_or_else(|| panel_dir(&st, target))
             } else {
@@ -4977,6 +5208,10 @@ pub fn install(window: &MainWindow, state: AppState) {
                 warn!(name = %new, "rename: name conflicts, ignoring");
                 return;
             }
+            if rename_blocked_by_operation(&w, &st, &from) {
+                *st.rename_source.borrow_mut() = None;
+                return;
+            }
             // The name ACTUALLY obtained (authoritative: the path returned by the OS), to
             // find the row again after re-sorting.
             let renamed_to = match ops::rename_in_place(&from, &new) {
@@ -5005,11 +5240,12 @@ pub fn install(window: &MainWindow, state: AppState) {
             // delete/copy/move. Also clears the recursive-mtime cache.
             w.invoke_refresh_all();
             // Sorting may have moved the entry (sometimes off-screen): we
-            // re-select it and bring it into view.
+            // re-select it and bring it into view. A preview has no rows.
             if let Some(name) = renamed_to.and_then(|path| {
                 path.file_name()
                     .map(|name| name.to_string_lossy().into_owned())
-            }) {
+            }) && st.with_tabs(TabBook::shows_listing)
+            {
                 focus_entry_by_name(&w, &st, &name);
             }
         });
@@ -5030,6 +5266,13 @@ pub fn install(window: &MainWindow, state: AppState) {
             };
             if rename_name_status_now(&st, &from, &new) != RenameNameStatus::ReplaceableFile {
                 warn!(name = %new, "rename force replace: target cannot be replaced");
+                return false;
+            }
+            // The replaced file is touched as much as the renamed one.
+            let replaced = from.with_file_name(&new);
+            if rename_blocked_by_operation(&w, &st, &from)
+                || rename_blocked_by_operation(&w, &st, &replaced)
+            {
                 return false;
             }
             let replaced_to = match ops::rename_in_place_replacing_file(&from, &new) {
@@ -5071,11 +5314,15 @@ pub fn install(window: &MainWindow, state: AppState) {
         let weak = window.as_weak();
         window.on_create_check(move |kind: i32, name: SharedString| {
             let Some(w) = weak.upgrade() else { return };
-            if kind != 0 && kind != 1 && kind != 4 {
+            // A symlink names a plain entry in the current folder, so it is
+            // judged like a new file and its reason reaches the field as the
+            // user types, instead of the click doing nothing.
+            if !matches!(kind, 0 | 1 | 3 | 4 | 5) {
                 w.set_create_name_valid(true);
                 w.set_create_conflict(false);
-                // Clears whatever the folder/file mode had reported: these
-                // modes judge the name by their own rules, further down.
+                // Clears whatever another mode had reported: a `.lnk` shortcut
+                // appends its own extension and keeps its own rules, further
+                // down.
                 w.set_create_name_error(SharedString::new());
                 return;
             }
@@ -5090,7 +5337,8 @@ pub fn install(window: &MainWindow, state: AppState) {
     }
     // Creation of a new folder / file / shortcut (empty-area popup) in
     // the active panel's current folder. `kind`: 0 = folder, 1 = file,
-    // 2 = .lnk shortcut (Windows).
+    // 2 = .lnk shortcut (Windows), 3 = link, 4 = registered document
+    // (Windows), 5 = file holding pasted text.
     {
         let st = state.clone();
         let weak = window.as_weak();
@@ -5124,7 +5372,17 @@ pub fn install(window: &MainWindow, state: AppState) {
                         push_create_name_status(&w, lang, &name, availability);
                         return false;
                     }
-                    match ops::create_entry(&cur, &name, kind == 0) {
+                    // Kind 5 saves the clipboard text the popup was opened with.
+                    let result = if kind == 5 {
+                        ops::create_file_with_contents(
+                            &cur,
+                            &name,
+                            w.get_create_content().as_bytes(),
+                        )
+                    } else {
+                        ops::create_entry(&cur, &name, kind == 0)
+                    };
+                    match result {
                         Ok(p) => {
                             info!(path = %p.display(), kind, "created entry");
                             p.file_name().map(|n| n.to_string_lossy().into_owned())
@@ -5206,10 +5464,12 @@ pub fn install(window: &MainWindow, state: AppState) {
             // Commands pinned to the view BACKGROUND (bit 4) — target the
             // current folder (e.g. "open a shell here").
             push_ctx_custom_entries(&w, &st, openers::CTX_BACKGROUND, &[]);
+            terminals::push_menu_entries(&w, &st);
             w.set_ctx_custom_bg(true);
             // Shell menu of the CURRENT FOLDER "as an item":
             // exposes the full menus of archivers, shells, comparison tools…
-            // where Windows's "background" menu is much sparser.
+            // where Windows's "background" menu is much sparser. A drive root
+            // takes its background menu instead (see `shellmenu`).
             let cur = st.current_path();
             refresh_shell_menu(&w, &st, std::slice::from_ref(&cur));
             w.set_ctx_on_empty(true);
@@ -5361,7 +5621,8 @@ pub fn install(window: &MainWindow, state: AppState) {
         let weak = window.as_weak();
         window.on_action_delete(move || {
             let Some(w) = weak.upgrade() else { return };
-            let paths = selected_paths(&st);
+            // In a preview, the file it shows.
+            let paths = preview::subject_paths(&st);
             if paths.is_empty() {
                 return;
             }
@@ -5387,7 +5648,8 @@ pub fn install(window: &MainWindow, state: AppState) {
                 return;
             }
             let lang = st.snapshot_config().language;
-            start_heavy_op(&w, &st, Heavy::Trash(paths), lang, None, None, None);
+            preview::leave_deleted(&w, &st, &paths);
+            start_heavy_op(&w, &st, Heavy::Trash(paths), lang, Vec::new(), None, None);
         });
     }
     // Ctrl+Z (customizable) restores only the last deleted item,
@@ -5419,8 +5681,10 @@ pub fn install(window: &MainWindow, state: AppState) {
             // atomic operation, so it offers no cancellation.
             let op_id = st.ops.register(OpHandle {
                 cancel: None,
-                pending_focus: None,
+                pending_focus: Vec::new(),
                 targets: vec![original_path.clone()],
+                // The item comes back from the trash, outside every view.
+                sources: Vec::new(),
                 thumbnail_invalidations: vec![original_path.clone()],
                 transient_cleanup: None,
                 manual_insertion: None,
@@ -5451,7 +5715,7 @@ pub fn install(window: &MainWindow, state: AppState) {
         let weak = window.as_weak();
         window.on_action_delete_permanent(move || {
             let Some(w) = weak.upgrade() else { return };
-            let paths = selected_paths(&st);
+            let paths = preview::subject_paths(&st);
             if paths.is_empty() {
                 return;
             }
@@ -5475,51 +5739,29 @@ pub fn install(window: &MainWindow, state: AppState) {
                 return;
             }
             let lang = st.snapshot_config().language;
+            preview::leave_deleted(&w, &st, &paths);
             let work = if w.get_delete_warning_permanent() {
                 Heavy::PermanentDelete(paths)
             } else {
                 Heavy::Trash(paths)
             };
-            start_heavy_op(&w, &st, work, lang, None, None, None);
+            start_heavy_op(&w, &st, work, lang, Vec::new(), None, None);
         });
     }
 
-    // Properties: the system's **native** dialog, on both platforms —
-    // Windows via the shell (Security/Details/Versions tabs…), Linux via
-    // `org.freedesktop.FileManager1` (the desktop's own file manager). There is
-    // no more internal panel: as with the other desktop integrations
-    // (opening via `xdg-open`, `zenity`/`kdialog` picker…), a failure is
-    // simply reported to the user.
+    // Properties: the desktop's own dialog when it has one, Windows through the
+    // shell, Linux through a file manager known to answer
+    // `org.freedesktop.FileManager1` with a real dialog. Favnyr's panel
+    // describes the item otherwise.
     {
         let st = state.clone();
         let weak = window.as_weak();
         window.on_action_properties(move || {
             let Some(w) = weak.upgrade() else { return };
-            let paths = selected_paths(&st);
-            let Some(first) = paths.first().cloned() else {
+            let Some(first) = preview::subject_paths(&st).first().cloned() else {
                 return;
             };
-            let lang = st.snapshot_config().language;
-            // The desktop's own dialog first: it knows the session, its themes
-            // and whatever the user already configured there. The internal
-            // panel answers for a session with no file manager to ask, which
-            // is the reason it exists.
-            match actions::show_native_properties(&first) {
-                Ok(()) => return,
-                Err(err) => {
-                    debug!(error = %err, path = %first.display(),
-                        "no native properties dialog, falling back to the panel");
-                }
-            }
-            let ext = first
-                .extension()
-                .map(|e| e.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_default();
-            let icon = self_icon(&first, &ext, true);
-            if !properties::open(&w, &first, lang, mtime_offset(), icon) {
-                error!(path = %first.display(), "neither dialog could describe the item");
-                notice(&w, i18n::tr(lang, "prop_native_failed"), NoticeKind::Error);
-            }
+            open_properties_for(&w, &st, &first);
         });
         {
             let weak = window.as_weak();
@@ -5760,6 +6002,182 @@ pub fn install(window: &MainWindow, state: AppState) {
             st.persist_workspace();
         });
     }
+    // Criterion the listing is split by, chosen or stepped to the next one.
+    {
+        let st = state.clone();
+        let weak = window.as_weak();
+        window.on_set_group_by(move |idx: i32, code: SharedString| {
+            let Some(w) = weak.upgrade() else { return };
+            let by = if code.as_str() == "none" {
+                None
+            } else if let Some(by) = GroupBy::from_code(&code) {
+                Some(by)
+            } else {
+                warn!(code = %code, "unknown section criterion");
+                return;
+            };
+            apply_group_by(&w, &st, idx, by);
+        });
+    }
+    {
+        let st = state.clone();
+        let weak = window.as_weak();
+        window.on_cycle_group_by(move |idx: i32| {
+            let Some(w) = weak.upgrade() else { return };
+            let current = {
+                let panels = st.panels.borrow();
+                let Some(p) = panels.get(idx.max(0) as usize) else {
+                    return;
+                };
+                p.tabs.tabs[p.tabs.active].group.by
+            };
+            apply_group_by(&w, &st, idx, GroupBy::after(current));
+        });
+    }
+    // The two options of the split. Keeping folders apart changes the order,
+    // so it lists again; a single open section only shapes the next expand.
+    {
+        let st = state.clone();
+        let weak = window.as_weak();
+        window.on_set_group_option(move |idx: i32, option: SharedString, value: bool| {
+            let Some(w) = weak.upgrade() else { return };
+            let relist = {
+                let mut panels = st.panels.borrow_mut();
+                let Some(p) = panels.get_mut(idx.max(0) as usize) else {
+                    return;
+                };
+                let a = p.tabs.active;
+                let tab = &mut p.tabs.tabs[a];
+                match option.as_str() {
+                    "single" => {
+                        tab.group.single_open = value;
+                        false
+                    }
+                    "folders" => {
+                        if tab.group.folders_apart == value {
+                            return;
+                        }
+                        tab.group.folders_apart = value;
+                        tab.collapsed_sections = None;
+                        true
+                    }
+                    _ => {
+                        warn!(option = %option, "unknown section option");
+                        return;
+                    }
+                }
+            };
+            if relist {
+                let cur = st.current_path();
+                if !cur.as_os_str().is_empty() {
+                    refresh_listing(&w, &st, &cur);
+                }
+            } else {
+                // Nothing to list again, but the menu shows the option's state
+                // and reads it from the published view.
+                update_panels_ui(&w, &st);
+            }
+            st.persist_workspace();
+        });
+    }
+    // Collapsing or expanding sections rearranges the rows the panel already
+    // holds: no listing, no disk access.
+    {
+        let st = state.clone();
+        let weak = window.as_weak();
+        window.on_section_toggle(move |idx: i32, index: i32| {
+            let Some(w) = weak.upgrade() else { return };
+            let (compact_icon_rows, item_spacing) = {
+                let config = st.config.borrow();
+                (
+                    config.compact_icon_rows_in_preview,
+                    config.view_item_spacing,
+                )
+            };
+            let changed = {
+                // Released with this block: the publication below reads the
+                // folder state again.
+                let folder_state = folder_state_now(&st);
+                let mut panels = st.panels.borrow_mut();
+                let Some(p) = panels.get_mut(idx.max(0) as usize) else {
+                    return;
+                };
+                let keys: Vec<SectionKey> =
+                    p.sections.borrow().iter().map(|s| s.key.clone()).collect();
+                let Some(key) = usize::try_from(index)
+                    .ok()
+                    .and_then(|i| keys.get(i).cloned())
+                else {
+                    return;
+                };
+                let a = p.tabs.active;
+                let colored_folders = colored_folders_of(&p.tabs.tabs[a], &folder_state);
+                let tab = &mut p.tabs.tabs[a];
+                let single_open = tab.group.single_open;
+                fold_section(tab.collapsed_sections_mut(), keys, key, single_open);
+                let listing = p.listing(colored_folders);
+                replace_reordered_rows(p, listing, compact_icon_rows, item_spacing)
+            };
+            if changed {
+                update_panels_ui(&w, &st);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let weak = window.as_weak();
+        window.on_sections_set_all(move |idx: i32, collapse: bool| {
+            let Some(w) = weak.upgrade() else { return };
+            let (compact_icon_rows, item_spacing) = {
+                let config = st.config.borrow();
+                (
+                    config.compact_icon_rows_in_preview,
+                    config.view_item_spacing,
+                )
+            };
+            let changed = {
+                let folder_state = folder_state_now(&st);
+                let mut panels = st.panels.borrow_mut();
+                let Some(p) = panels.get_mut(idx.max(0) as usize) else {
+                    return;
+                };
+                let keys: Vec<SectionKey> =
+                    p.sections.borrow().iter().map(|s| s.key.clone()).collect();
+                if keys.is_empty() {
+                    return;
+                }
+                let a = p.tabs.active;
+                let colored_folders = colored_folders_of(&p.tabs.tabs[a], &folder_state);
+                let set = p.tabs.tabs[a].collapsed_sections_mut();
+                set.clear();
+                if collapse {
+                    set.extend(keys);
+                }
+                let listing = p.listing(colored_folders);
+                replace_reordered_rows(p, listing, compact_icon_rows, item_spacing)
+            };
+            if changed {
+                update_panels_ui(&w, &st);
+            }
+        });
+    }
+    // Header under a content point, resolved on the model Slint already
+    // holds, for the same reason as the row hit-test above it.
+    {
+        let weak = window.as_weak();
+        window.on_panel_section_at_content_point(move |panel: i32, y: f32| -> i32 {
+            if panel < 0 {
+                return -1;
+            }
+            let Some(window) = weak.upgrade() else {
+                return -1;
+            };
+            window
+                .get_panels()
+                .row_data(panel as usize)
+                .map_or(-1, |view| section_at_content_y(&view.sections, y))
+        });
+    }
     // Extension filter — toggled from the columns menu: shows /
     // hides panel `idx`'s input bar (turning it off clears the text).
     {
@@ -5801,24 +6219,37 @@ pub fn install(window: &MainWindow, state: AppState) {
         window.on_manual_order_toggle(move |idx: i32| {
             let Some(w) = weak.upgrade() else { return };
             let panel_idx = idx.max(0) as usize;
-            let current = {
-                let panels = st.panels.borrow();
-                let Some(panel) = panels.get(panel_idx) else {
-                    return;
-                };
-                let active = panel.tabs.active;
-                panel.tabs.tabs[active].current_path.clone()
+            let Some(current) = panel_folder(&st, panel_idx) else {
+                return;
             };
-            update_folder_state(&st, |folder_state| {
-                if folder_state.is_manual(&current) {
-                    folder_state.disable(&current)
-                } else {
-                    folder_state.enable(&current, Vec::new())
-                }
-            });
-            *st.active_panel.borrow_mut() = panel_idx;
-            if !current.as_os_str().is_empty() {
-                refresh_all_panels(&w, &st);
+            let (manual, has_order) = {
+                let folder_state = folder_state_now(&st);
+                (
+                    folder_state.is_manual(&current),
+                    folder_state
+                        .order(&current)
+                        .is_some_and(|order| !order.is_empty()),
+                )
+            };
+            // Leaving the mode discards the order the folder was given, so
+            // it is confirmed first whenever there is one to lose. Entering
+            // it loses nothing and stays immediate.
+            if has_order {
+                w.set_manual_leave_panel(idx);
+                w.set_manual_leave_open(true);
+                return;
+            }
+            set_manual_order(&w, &st, panel_idx, &current, !manual);
+        });
+    }
+    {
+        let st = state.clone();
+        let weak = window.as_weak();
+        window.on_manual_order_leave_confirmed(move |idx: i32| {
+            let Some(w) = weak.upgrade() else { return };
+            let panel_idx = idx.max(0) as usize;
+            if let Some(current) = panel_folder(&st, panel_idx) {
+                set_manual_order(&w, &st, panel_idx, &current, false);
             }
         });
     }
@@ -5901,6 +6332,7 @@ pub fn install(window: &MainWindow, state: AppState) {
                     }
                 };
                 if let Some(panel) = closed_panel {
+                    preview::return_to_source(&st, &panel);
                     remember_closed_panel(&st, panel);
                     w.set_closed_tabs_available(true);
                     switch_active_panel(&w, &st);
@@ -6016,7 +6448,12 @@ pub fn install(window: &MainWindow, state: AppState) {
         let weak = window.as_weak();
         window.on_panel_closed(move |idx: i32| {
             let Some(w) = weak.upgrade() else { return };
-            if let Some(panel) = take_view(&st, idx.max(0) as usize) {
+            let idx = idx.max(0) as usize;
+            let was_active = idx == *st.active_panel.borrow();
+            if let Some(panel) = take_view(&st, idx) {
+                if was_active {
+                    preview::return_to_source(&st, &panel);
+                }
                 remember_closed_panel(&st, panel);
                 w.set_closed_tabs_available(true);
                 switch_active_panel(&w, &st);
@@ -6094,11 +6531,15 @@ pub fn install(window: &MainWindow, state: AppState) {
                     .ok()
                     .and_then(|panels| {
                         let panel = panels.get(panel as usize)?;
+                        let old_grid = panel.sectioned_grid();
                         let old = panel.item_grid.replace(layout);
                         if old == layout {
                             return Some(top);
                         }
-                        let geometry = arranged_model_geometry(&*panel.rows_model, old);
+                        // The sections follow the new lattice before any
+                        // geometry is read from it.
+                        panel.relayout_sections();
+                        let geometry = arranged_model_geometry(&*panel.rows_model, old_grid);
                         let anchor = geometry.capture_anchor(
                             panel.viewport_top.get(),
                             panel.viewport_height.get(),
@@ -6106,7 +6547,7 @@ pub fn install(window: &MainWindow, state: AppState) {
                             None,
                         );
                         Some(
-                            arranged_model_geometry(&*panel.rows_model, layout)
+                            arranged_model_geometry(&*panel.rows_model, panel.sectioned_grid())
                                 .restore_top(anchor, top, height),
                         )
                     })
@@ -6146,9 +6587,12 @@ pub fn install(window: &MainWindow, state: AppState) {
                     .get_panels()
                     .row_data(panel as usize)
                     .map(|view| match grid_from_ui(grid) {
-                        Some(layout) => layout
-                            .index_at(view.rows.row_count(), x, y)
-                            .map_or(-1, |index| index as i32),
+                        Some(layout) => SectionedGrid {
+                            layout,
+                            spans: spans_from_rows(&view.sections),
+                        }
+                        .index_at(view.rows.row_count(), x, y)
+                        .map_or(-1, |index| index as i32),
                         None => row_index_at_content_y(&view.rows, y),
                     })
                     .unwrap_or(-1)
@@ -6642,6 +7086,24 @@ pub fn install(window: &MainWindow, state: AppState) {
     // App version (displayed in the Settings header).
     window.set_app_version(env!("CARGO_PKG_VERSION").into());
 
+    // Web addresses of the About page. A click names one by its index, so
+    // nothing else can be opened from there.
+    let about_links = about_links();
+    window.set_about_links(ModelRc::new(VecModel::from(
+        about_links
+            .iter()
+            .map(|link| SharedString::from(link.as_str()))
+            .collect::<Vec<_>>(),
+    )));
+    window.on_open_about_link(move |index| {
+        let Some(link) = usize::try_from(index).ok().and_then(|i| about_links.get(i)) else {
+            return;
+        };
+        if let Err(err) = actions::open_web_address(link) {
+            error!(error = %err, "opening an About link failed");
+        }
+    });
+
     // ----- XDG paths (informational in the Settings panel) -----
     window.set_config_dir_path(paths::config_path().display().to_string().into());
     window.set_data_dir_path(paths::data_dir().display().to_string().into());
@@ -6930,36 +7392,7 @@ pub fn install(window: &MainWindow, state: AppState) {
             });
         });
     }
-    // Hands a keyboard slot to a workspace, or takes its slot away with zero.
-    {
-        let st = state.clone();
-        let weak = window.as_weak();
-        window.on_ws_set_slot(move |id: SharedString, slot: i32| {
-            let st = st.clone();
-            let weak = weak.clone();
-            let id = id.to_string();
-            defer(move || {
-                let Some(w) = weak.upgrade() else { return };
-                let wanted = u8::try_from(slot).ok().filter(|value| *value > 0);
-                match workspace::set_workspace_slot(&paths::workspaces_dir(), &id, wanted) {
-                    Ok(previous) => {
-                        info!(id = %id, slot, "workspace slot assigned");
-                        refresh_workspaces_ui(&w, &st);
-                        // Say whose slot was taken. The picker names the holder
-                        // before the click, but the row that lost it may be out
-                        // of sight, and a shortcut that silently stopped working
-                        // is the kind of thing found much later.
-                        if previous.is_some() {
-                            w.set_ws_toast(w.global::<crate::Strings>().get_ws_toast_slot_moved());
-                        }
-                    }
-                    Err(err) => {
-                        error!(error = %err, id = %id, slot, "assign workspace slot failed")
-                    }
-                }
-            });
-        });
-    }
+    workspace_quicklaunch::install(window, &state);
     // Theme of a workspace. Deferred like every other row action: refreshing
     // the list destroys the row whose callback is running.
     {
@@ -7010,18 +7443,23 @@ pub fn install(window: &MainWindow, state: AppState) {
             });
         });
     }
-    // Keyboard slots have their own save policy, independent of manual loading.
+    // Quick launch has its own save policy, independent of panel loading.
     {
         let st = state.clone();
         let weak = window.as_weak();
         window.on_ws_load_slot_action(move |action: SharedString| {
-            let Some(slot) = action
+            let step = match action.as_str() {
+                "quicklaunch-next" => Some(true),
+                "quicklaunch-prev" => Some(false),
+                _ => None,
+            };
+            let slot = action
                 .as_str()
                 .strip_prefix("load-workspace-")
-                .and_then(|digit| digit.parse::<u8>().ok())
-            else {
+                .and_then(|digit| digit.parse::<u8>().ok());
+            if step.is_none() && slot.is_none() {
                 return;
-            };
+            }
             let st = st.clone();
             let weak = weak.clone();
             defer(move || {
@@ -7029,22 +7467,31 @@ pub fn install(window: &MainWindow, state: AppState) {
                 if w.get_ws_dirty_warn_open() {
                     return;
                 }
-                let dir = paths::workspaces_dir();
-                let Some(target) = workspace::workspace_with_slot(&dir, slot) else {
-                    // The slot answers to nobody. Staying silent is the point:
-                    // a stray digit must not interrupt with a message.
-                    return;
+                let target = match (step, slot) {
+                    // The pinned buttons as published, already in slot order.
+                    (Some(forward), _) => {
+                        let pinned: Vec<SharedString> = w
+                            .get_quicklaunch_entries()
+                            .iter()
+                            .map(|entry| entry.id)
+                            .collect();
+                        workspace_quicklaunch::step_target(
+                            &pinned,
+                            w.get_quicklaunch_current().as_str(),
+                            forward,
+                        )
+                        .map(|id| id.to_string())
+                    }
+                    (None, Some(slot)) => {
+                        workspace::workspace_with_slot(&paths::workspaces_dir(), slot)
+                    }
+                    (None, None) => None,
                 };
-                // Pressing the current slot is a no-op, including for saving.
-                if current_workspace_id(&st).as_deref() == Some(target.as_str()) {
-                    return;
-                }
-                let policy = st.config.borrow().workspace_shortcut_save;
-                if !prepare_workspace_load(&w, &st, policy, Some(&target), true) {
-                    return;
-                }
-                load_named_into(&w, &st, &target);
-                refresh_workspaces_ui(&w, &st);
+                // Nothing pinned, or a slot that answers to nobody. Staying
+                // silent is the point: a stray key must not interrupt with a
+                // message.
+                let Some(target) = target else { return };
+                workspace_quicklaunch::request_load(&w, &st, &target);
             });
         });
     }
@@ -7388,7 +7835,7 @@ fn load_named_into(window: &MainWindow, state: &AppState, id: &str) {
         Ok((name, ws)) => {
             info!(id = %id, name, "workspace loaded");
             state.replace_with_workspace(ws);
-            *state.current_workspace.borrow_mut() = Some(name);
+            *state.current_workspace.borrow_mut() = Some(name.clone());
             state.remember_workspace_saved();
             // The theme of the workspace that is now loaded, or the global one
             // when it imposes none. Asked for before the panels are refreshed
@@ -7402,8 +7849,23 @@ fn load_named_into(window: &MainWindow, state: &AppState, id: &str) {
             refresh_all_panels(window, state);
             state.persist_workspace();
             update_window_title(window, state);
+            // Every caller is a load the user asked for, from the list, the
+            // guard dialog or quick launch: confirmed the way a save is, with
+            // the same short success notice.
+            let msg = window
+                .global::<crate::Strings>()
+                .get_ws_notice_loaded()
+                .replace("{name}", &name);
+            notice_for(window, msg, NoticeKind::Success, 2_000);
         }
-        Err(err) => error!(error = %err, id = %id, "load named workspace failed"),
+        Err(err) => {
+            error!(error = %err, id = %id, "load named workspace failed");
+            notice(
+                window,
+                i18n::tr(state.config.borrow().language, "ws_quicklaunch_load_failed"),
+                NoticeKind::Error,
+            );
+        }
     }
 }
 
@@ -7428,7 +7890,7 @@ fn prepare_workspace_load(
     }
 }
 
-/// Shared confirmation for panel loading and numbered shortcuts.
+/// Shared confirmation for panel loading and quick launch.
 fn open_workspace_load_warning(
     window: &MainWindow,
     target: Option<&str>,
@@ -7646,6 +8108,7 @@ fn publish_workspaces_ui(
 ) {
     let lang = state.config.borrow().language;
     push_workspace_slots_ui(window, state, &metas);
+    workspace_quicklaunch::publish(window, state, &metas);
     let cur_name = state.current_workspace.borrow().clone();
     // Same source of truth as the title's asterisk — no second comparison
     // logic should appear here.
@@ -7673,6 +8136,7 @@ fn publish_workspaces_ui(
                 is_current,
                 is_dirty,
                 slot: i32::from(m.slot.unwrap_or(0)),
+                pinned: m.pinned,
                 theme: workspace_theme_label(m.theme.as_deref(), lang).into(),
                 theme_id: m.theme.unwrap_or_default().into(),
             }
@@ -7801,16 +8265,27 @@ fn push_workspace_slots_ui(
     let lang = state.config.borrow().language;
     let km = state.keymap.borrow();
     let mut taken: Vec<SharedString> = Vec::with_capacity(workspace::MAX_WORKSPACE_SLOT as usize);
+    let mut owners: Vec<SharedString> = Vec::with_capacity(workspace::MAX_WORKSPACE_SLOT as usize);
     let mut tips: Vec<SharedString> = Vec::with_capacity(workspace::MAX_WORKSPACE_SLOT as usize);
     for slot in 1..=workspace::MAX_WORKSPACE_SLOT {
+        owners.push(
+            metas
+                .iter()
+                .find(|meta| meta.slot == Some(slot))
+                .map(|meta| SharedString::from(meta.id.as_str()))
+                .unwrap_or_default(),
+        );
         taken.push(
             metas
                 .iter()
                 .find(|meta| meta.slot == Some(slot))
                 .map(|meta| {
-                    SharedString::from(
-                        i18n::tr(lang, "ws_slot_taken").replace("{name}", &meta.name),
-                    )
+                    let mut text = i18n::tr(lang, "ws_slot_taken").replace("{name}", &meta.name);
+                    if meta.pinned {
+                        text.push(' ');
+                        text.push_str(&i18n::tr(lang, "ws_quicklaunch_unpin_previous"));
+                    }
+                    SharedString::from(text)
                 })
                 .unwrap_or_default(),
         );
@@ -7824,6 +8299,7 @@ fn push_workspace_slots_ui(
         });
     }
     window.set_ws_slot_taken(ModelRc::new(VecModel::from(taken)));
+    window.set_ws_slot_owners(ModelRc::new(VecModel::from(owners)));
     window.set_ws_slot_tips(ModelRc::new(VecModel::from(tips)));
 }
 
@@ -7857,6 +8333,8 @@ enum NoticeKind {
     FavExists,
     /// Danger + bookmark: favorite whose target cannot be found.
     FavMissing,
+    /// Info + eye: a preview is already visible for this view.
+    Preview,
     /// Info + gear: something the user can settle in Settings.
     Settings,
     /// Info + closed padlock: a volume that cannot be entered as things
@@ -7879,6 +8357,7 @@ impl NoticeKind {
             NoticeKind::FavAdded => (1, 3),
             NoticeKind::FavExists => (2, 3),
             NoticeKind::FavMissing => (0, 3),
+            NoticeKind::Preview => (2, 5),
         }
     }
 }
@@ -7951,6 +8430,78 @@ fn delete_failure_kind(
     #[cfg(not(windows))]
     let _ = path;
     kind
+}
+
+/// Folder a terminal should open in so the user can finish by hand what a
+/// refused permission stopped, and `None` for every other reason: the card then
+/// offers nothing, since the application never raises its own rights.
+///
+/// The PARENT, not the item itself. A terminal opened inside a folder cannot
+/// delete that folder, and the opener keeps a directory as its own working
+/// directory rather than stepping up.
+fn permission_fix_dir(path: &Path, kind: Option<std::io::ErrorKind>) -> Option<PathBuf> {
+    if kind != Some(std::io::ErrorKind::PermissionDenied) {
+        return None;
+    }
+    path.parent().map(Path::to_path_buf)
+}
+
+/// Describes one item, wherever the request came from: a selection in a view or
+/// an entry of the sidebar, which has no selection to read.
+///
+/// The desktop's own dialog first: it knows the session, its themes and whatever
+/// the user already configured there. The internal panel answers when the
+/// desktop has no dialog it can be trusted to show.
+fn open_properties_for(window: &MainWindow, state: &AppState, path: &Path) {
+    let lang = state.snapshot_config().language;
+    // Under Linux, finding the file manager may mean starting it, and its reply
+    // may wait for its dialog to close: neither may hold the interface.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let weak = window.as_weak();
+        let target = path.to_path_buf();
+        let spawned = std::thread::Builder::new()
+            .name("favnyr-properties".into())
+            .spawn(move || {
+                if let Err(err) = actions::show_native_properties(&target) {
+                    debug!(error = %err, path = %target.display(),
+                        "no native properties dialog, falling back to the panel");
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(window) = weak.upgrade() {
+                            open_properties_panel(&window, &target, lang);
+                        }
+                    });
+                }
+            });
+        if let Err(err) = spawned {
+            error!(error = %err, "cannot start the properties worker");
+            open_properties_panel(window, path, lang);
+        }
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    if let Err(err) = actions::show_native_properties(path) {
+        debug!(error = %err, path = %path.display(),
+            "no native properties dialog, falling back to the panel");
+        open_properties_panel(window, path, lang);
+    }
+}
+
+/// Favnyr's own properties panel, or a notice when even it cannot describe
+/// the item.
+fn open_properties_panel(window: &MainWindow, path: &Path, lang: Lang) {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let icon = self_icon(path, &ext, true);
+    if !properties::open(window, path, lang, mtime_offset(), icon) {
+        error!(path = %path.display(), "neither dialog could describe the item");
+        notice(
+            window,
+            i18n::tr(lang, "prop_native_failed"),
+            NoticeKind::Error,
+        );
+    }
 }
 
 fn delete_failure_notice(path: &Path, lang: Lang, kind: Option<std::io::ErrorKind>) -> String {
@@ -8122,6 +8673,12 @@ fn notice_for(w: &MainWindow, text: impl Into<SharedString>, kind: NoticeKind, d
 }
 
 /// Uses the global notice route when a startup argument cannot name a folder.
+/// Says, in the view the window opened on, that the address it was started
+/// with belongs to the desktop rather than to a filesystem.
+pub fn show_startup_foreign_uri(window: &MainWindow, state: &AppState, uri: &str) {
+    show_foreign_uri(window, state, uri);
+}
+
 pub fn show_invalid_startup_location_notice(window: &MainWindow, state: &AppState, location: &str) {
     let lang = state.config.borrow().language;
     show_notice(
@@ -8169,11 +8726,15 @@ fn ui_scale_nearest_index(factor: f32) -> i32 {
         .unwrap_or(2)
 }
 
-/// Applies the UI zoom: (SCREEN scale captured once) × `factor`, clamped, via
+fn effective_ui_scale(native_scale: f32, factor: f32) -> f32 {
+    (native_scale * factor).clamp(0.5, 4.0)
+}
+
+/// Applies the UI zoom: native screen scale multiplied by `factor`, clamped, via
 /// the public `dispatch_event(ScaleFactorChanged)` API → Slint re-scales and
 /// re-lays-out the whole UI (fonts, margins, icons). Doesn't redispatch if
-/// the scale is already correct (avoids an unnecessary relayout). The raw OS scale is
-/// remembered on the 1st call so it stays the reference even after our own zooms.
+/// the scale is already correct (avoids an unnecessary relayout). The raw OS
+/// scale is kept separate from Favnyr's synthetic scale changes.
 fn apply_ui_scale(window: &MainWindow, state: &AppState, factor: f32) {
     let base = state.ui_base_scale.get();
     let base = if base > 0.0 {
@@ -8183,7 +8744,7 @@ fn apply_ui_scale(window: &MainWindow, state: &AppState, factor: f32) {
         state.ui_base_scale.set(os);
         os
     };
-    let target = (base * factor).clamp(0.5, 4.0);
+    let target = effective_ui_scale(base, factor);
     let win = window.window();
     if (win.scale_factor() - target).abs() <= 0.001 {
         return;
@@ -8253,6 +8814,9 @@ fn spawn_eject(window: &MainWindow, state: &AppState, device: String, op: EjectO
     if let Ok(mut w) = state.watcher.lock() {
         *w = None; // releases the OS handle (otherwise it self-vetoes)
     }
+    // The previews' watches hold folder handles too; the refresh that ends
+    // the eject lets them watch again.
+    preview::release_watches(state);
     let weak = window.as_weak();
     let lang = state.snapshot_config().language;
     let lease = crate::background_work::acquire();
@@ -8316,82 +8880,6 @@ fn drives_space_signature(lang: Lang) -> u64 {
     hasher.finish()
 }
 
-/// What the capacity gauge shows for one place. Level `-1` means no gauge.
-///
-/// Only a local volume that answered gets one. A share is never measured (the
-/// call leaves the machine and the answer would describe the server), and
-/// neither is a shortcut or the trash, which live on a volume already listed on
-/// its own line — stating the same capacity twice under two names reads as a
-/// contradiction, not as agreement.
-struct DriveSpaceUi {
-    /// `-1` no gauge · `0` roomy · `1` low · `2` critical.
-    level: i32,
-    /// Share of the volume in use, 0..1 — the bar grows with it.
-    used_ratio: f32,
-    /// "26.0 / 57.3 GB", and the used figure alone for a narrow panel.
-    text: String,
-    text_short: String,
-    /// One-line breakdown for the hover hint, where there is room to name
-    /// each figure instead of leaving the reader to infer which is which.
-    hint: String,
-}
-
-impl DriveSpaceUi {
-    /// No capacity to show: not a local volume, or one that did not answer.
-    fn none() -> Self {
-        DriveSpaceUi {
-            level: -1,
-            used_ratio: 0.0,
-            text: String::new(),
-            text_short: String::new(),
-            hint: String::new(),
-        }
-    }
-}
-
-fn drive_space_ui(place: &favnyr_core::places::Place, lang: Lang) -> DriveSpaceUi {
-    use favnyr_core::places::PlaceKind;
-    // A volume nobody has mounted has a size but no occupancy: no filesystem is
-    // open to report one. It shows the figure and no gauge — an empty bar would
-    // claim the volume is empty, which is a different statement.
-    if matches!(place.kind, PlaceKind::Volume | PlaceKind::LockedVolume) {
-        if place.total_bytes == 0 {
-            return DriveSpaceUi::none();
-        }
-        let size = rfs::format_size(place.total_bytes, i18n::size_units(lang));
-        let hint = if place.kind == PlaceKind::LockedVolume {
-            "volume_locked_hint"
-        } else {
-            "volume_not_mounted_hint"
-        };
-        return DriveSpaceUi {
-            level: -1,
-            used_ratio: 0.0,
-            text: size.clone(),
-            text_short: size.clone(),
-            hint: i18n::tr(lang, hint).replace("{size}", &size),
-        };
-    }
-    if place.kind != PlaceKind::Drive || place.total_bytes == 0 {
-        return DriveSpaceUi::none();
-    }
-    let total = place.total_bytes;
-    let free = place.free_bytes.min(total);
-    let used = total - free;
-    DriveSpaceUi {
-        // The warning still comes from what is LEFT: that is the figure that
-        // decides whether the next operation fits, whatever the gauge draws.
-        level: rfs::free_space_level(free, total),
-        used_ratio: used as f32 / total as f32,
-        text: rfs::format_used_total(used, total, i18n::size_units(lang)),
-        text_short: rfs::format_size(used, i18n::size_units(lang)),
-        hint: i18n::tr(lang, "drive_space_hint")
-            .replace("{free}", &rfs::format_size(free, i18n::size_units(lang)))
-            .replace("{used}", &rfs::format_size(used, i18n::size_units(lang)))
-            .replace("{total}", &rfs::format_size(total, i18n::size_units(lang))),
-    }
-}
-
 /// Volumes seen but not mounted, re-read only when the block topology moved.
 /// Listing them spawns a process, which is why the answer is kept: the sidebar
 /// is rebuilt far more often than a disk is plugged in.
@@ -8411,75 +8899,12 @@ fn cached_unmounted_volumes(state: &AppState) -> Vec<favnyr_core::places::Place>
 
 fn refresh_sidebar(window: &MainWindow, state: &AppState) {
     use favnyr_core::places::{self, PlaceKind};
-    let lang = state.snapshot_config().language;
-    // Icon code (see SidebarItem): 0 folder · 1 home · 2 drive · 3
-    // trash · 4 network · 5 phone · 6 unmounted volume · 7 locked volume.
-    fn kind_code(k: PlaceKind) -> i32 {
-        match k {
-            PlaceKind::Folder => 0,
-            PlaceKind::Home => 1,
-            PlaceKind::Drive => 2,
-            PlaceKind::Trash => 3,
-            PlaceKind::Network => 4,
-            PlaceKind::Volume => 6,
-            PlaceKind::LockedVolume => 7,
-        }
-    }
-    let place_item = |p: places::Place| -> SidebarPlace {
-        let space = drive_space_ui(&p, lang);
-        SidebarPlace {
-            label: p.name.into(),
-            // A volume that is not mounted has no path yet. Like a portable
-            // device, it travels as the handle its own backend understands —
-            // here the block device that would be mounted — and `kind` tells
-            // the click handler how to read it.
-            path: if matches!(p.kind, PlaceKind::Volume | PlaceKind::LockedVolume) {
-                p.device.clone().into()
-            } else {
-                p.path.display().to_string().into()
-            },
-            kind: kind_code(p.kind),
-            removable: p.removable,
-            hotplug: p.hotplug,
-            device: p.device.into(),
-            space_level: space.level,
-            space_used_ratio: space.used_ratio,
-            space_text: space.text.into(),
-            space_text_short: space.text_short.into(),
-            space_hint: space.hint.into(),
-        }
-    };
-    let redirects = state.snapshot_config().sidebar_shortcut_redirects;
-    let shortcuts = places::user_place_candidates()
+    let config = state.snapshot_config();
+    let lang = config.language;
+    let place_item = |place| crate::sidebar::place_item(place, lang);
+    let shortcuts = crate::sidebar::shortcut_entries(&config.sidebar_shortcut_redirects)
         .into_iter()
-        .filter_map(|mut place| {
-            let mut path = place.path.clone();
-            // Each rename normally updates the original redirect in place.
-            // The bounded loop also repairs earlier chained entries safely.
-            for _ in 0..=redirects.len() {
-                let Some(next) = redirects.get(&path.to_string_lossy().into_owned()) else {
-                    break;
-                };
-                let next = PathBuf::from(next);
-                if ops::paths_equal(&next, &path) {
-                    break;
-                }
-                path = next;
-            }
-            if !path.is_dir() {
-                return None;
-            }
-            if path != place.path {
-                place.path = path;
-                place.name = place
-                    .path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| place.path.display().to_string());
-            }
-            Some(place)
-        })
-        .map(place_item)
+        .map(|(origin, place)| (origin, place_item(place)))
         .collect::<Vec<_>>();
     // Keep sections strictly grouped: local, Windows portable
     // devices, then network. An MTP isn't a core `Place`/`PathBuf`.
@@ -8514,6 +8939,11 @@ fn refresh_sidebar(window: &MainWindow, state: &AppState) {
                 space_text: SharedString::new(),
                 space_text_short: SharedString::new(),
                 space_hint: SharedString::new(),
+                root: SharedString::new(),
+                depth: 0,
+                expandable: false,
+                expanded: false,
+                loading: false,
             });
         }
         drives
@@ -8527,12 +8957,39 @@ fn refresh_sidebar(window: &MainWindow, state: &AppState) {
         .collect::<Vec<_>>();
     let trash = vec![place_item(places::trash_place())];
 
+    // Entries the user hid leave their section for its restore list. The
+    // trash is never hidden: it has no header to bring it back from.
+    let hidden = &config.sidebar_hidden_places;
+    let (drives, hidden_drives) = sidebar_hidden::partition(
+        hidden.section(SidebarSection::Drives),
+        sidebar_hidden::keyed_by_path(drives),
+    );
+    let (shortcuts, hidden_shortcuts) =
+        sidebar_hidden::partition(hidden.section(SidebarSection::Shortcuts), shortcuts);
+    let (network, hidden_network) = sidebar_hidden::partition(
+        hidden.section(SidebarSection::Network),
+        sidebar_hidden::keyed_by_path(network),
+    );
+    window.set_sidebar_hidden_drives(ModelRc::new(VecModel::from(hidden_drives)));
+    window.set_sidebar_hidden_shortcuts(ModelRc::new(VecModel::from(hidden_shortcuts)));
+    window.set_sidebar_hidden_network(ModelRc::new(VecModel::from(hidden_network)));
+
     // The four models remain semantic and stable; only their Slint rank
     // varies with the global preference. Trash stays outside this ordering.
-    window.set_sidebar_places_drives(ModelRc::new(VecModel::from(drives)));
-    window.set_sidebar_places_shortcuts(ModelRc::new(VecModel::from(shortcuts)));
-    window.set_sidebar_places_network(ModelRc::new(VecModel::from(network)));
+    // The three sections that unfold carry their open subfolders as rows.
+    window.set_sidebar_places_drives(ModelRc::new(VecModel::from(sidebar_tree::rows_with_trees(
+        state, 0, drives,
+    ))));
+    window.set_sidebar_places_shortcuts(ModelRc::new(VecModel::from(
+        sidebar_tree::rows_with_trees(state, 1, shortcuts),
+    )));
+    window.set_sidebar_places_network(ModelRc::new(VecModel::from(sidebar_tree::rows_with_trees(
+        state, 3, network,
+    ))));
     window.set_sidebar_places_trash(ModelRc::new(VecModel::from(trash)));
+    // A place nobody has looked at yet is probed off the UI thread, so one
+    // without a subfolder shows no chevron.
+    sidebar_tree::probe_unprobed(window, state);
 }
 
 /// Pushes the workspace-specific collapse state and the global config order to Slint.
@@ -8763,6 +9220,25 @@ fn annotation_target_paths(
 /// Annotations, favorites and sidebar redirects are persisted immediately;
 /// tabs and their histories remain workspace state and follow the normal
 /// workspace save lifecycle.
+/// Opens the rename dialog for `source`, named `name`, which is also the
+/// starting text: the current name is no conflict with itself.
+fn open_rename_popup(
+    window: &MainWindow,
+    state: &AppState,
+    source: PathBuf,
+    name: SharedString,
+    is_dir: bool,
+) {
+    *state.rename_source.borrow_mut() = Some(source);
+    window.set_rename_current_name(name.clone());
+    window.set_rename_current_is_dir(is_dir);
+    window.set_rename_conflict(false);
+    window.set_rename_replace_available(false);
+    window.set_rename_name_error(SharedString::new());
+    window.set_rename_new_name(name);
+    window.set_rename_popup_open(true);
+}
+
 fn track_renamed_path(window: &MainWindow, state: &AppState, from: &Path, to: &Path) {
     track_renamed_paths(window, state, &[(from.to_owned(), to.to_owned())]);
 }
@@ -8819,6 +9295,9 @@ fn track_renamed_paths(window: &MainWindow, state: &AppState, steps: &[(PathBuf,
         refresh_sidebar(window, state);
     }
 
+    // A previewed file keeps its preview under its new name.
+    preview::follow_renames(window, state, steps);
+
     {
         let mut folder_state = folder_state_for_update(state);
         let mut changed = false;
@@ -8858,6 +9337,88 @@ fn update_folder_state(
 
 fn append_paths_to_manual_order(state: &AppState, paths: &[PathBuf]) -> bool {
     update_folder_state(state, |folder_state| folder_state.append_paths(paths))
+}
+
+/// Folder of the active tab of `panel_index`, whatever its view shows.
+fn panel_folder(state: &AppState, panel_index: usize) -> Option<PathBuf> {
+    let panels = state.panels.borrow();
+    let panel = panels.get(panel_index)?;
+    Some(panel.tabs.tabs.get(panel.tabs.active)?.current_path.clone())
+}
+
+/// Turns the manual order of `directory` on or off, makes `panel_index` the
+/// active view and redraws every view, since the mode belongs to the folder
+/// and not to the tab showing it. Turning it off discards the stored order.
+fn set_manual_order(
+    window: &MainWindow,
+    state: &AppState,
+    panel_index: usize,
+    directory: &Path,
+    on: bool,
+) {
+    update_folder_state(state, |folder_state| {
+        if on {
+            folder_state.enable(directory, Vec::new())
+        } else {
+            folder_state.disable(directory)
+        }
+    });
+    *state.active_panel.borrow_mut() = panel_index;
+    if !directory.as_os_str().is_empty() {
+        refresh_all_panels(window, state);
+    }
+}
+
+/// Folder shown by `panel_index` when a reorder drop may act on it, with
+/// whether it is already in manual order.
+///
+/// A folder in manual order always accepts one. Any other does only when the
+/// setting lets a reorder switch it on, and while its listing is flat: split
+/// into sections it would be redrawn without them at the drop, which would
+/// then not land where it was shown. Search results come from several
+/// folders and are never reordered.
+fn reorder_target(state: &AppState, panel_index: usize) -> Option<(PathBuf, bool)> {
+    let (directory, sectioned) = {
+        let panels = state.panels.borrow();
+        let panel = panels.get(panel_index)?;
+        if panel.search.is_some() || !panel.tabs.shows_listing() {
+            return None;
+        }
+        let tab = panel.tabs.tabs.get(panel.tabs.active)?;
+        (tab.current_path.clone(), tab.group.by.is_some())
+    };
+    if folder_state_now(state).is_manual(&directory) {
+        return Some((directory, true));
+    }
+    (state.config.borrow().reorder_enables_manual_order && !sectioned).then_some((directory, false))
+}
+
+/// Puts the folder shown by `panel_index` in manual order when a reorder
+/// drop is about to act on it and may (see [`reorder_target`]), starting
+/// from the order on screen so the drop lands where it was shown. `None`
+/// when no reorder may act there, otherwise whether the folder was switched
+/// just now.
+fn ensure_manual_order(state: &AppState, panel_index: usize) -> Option<bool> {
+    let (directory, manual) = reorder_target(state, panel_index)?;
+    if manual {
+        return Some(false);
+    }
+    // A filter shows part of the listing only: an order started from it
+    // would rank what is hidden after everything else.
+    if state.panel_filter_active(panel_index) {
+        return None;
+    }
+    let names: Vec<String> = state
+        .panels
+        .borrow()
+        .get(panel_index)?
+        .rows_model
+        .iter()
+        .map(|row| row.name.to_string())
+        .collect();
+    info!(dir = %directory.display(), "folder switched to manual order by a reorder");
+    update_folder_state(state, |folder_state| folder_state.enable(&directory, names));
+    Some(true)
 }
 
 fn manual_order_insertion_for_panel(
@@ -9033,28 +9594,81 @@ fn refresh_annotations_ui(window: &MainWindow, state: &AppState) {
 
 /// Replaces a reordered model while keeping its cursor and range anchor tied
 /// to paths. Shared by asynchronous date sorting and folder-colour grouping.
+/// Lays the rows the panel holds out again, sections kept, after their
+/// visuals or heights changed. Their order is already settled, so no colour
+/// subdivision is applied again and the cursor and anchor stay where they
+/// are.
+fn relayout_arranged(
+    panel: &Panel,
+    listing: Listing,
+    zoom: i32,
+    compact_icon_rows: bool,
+    item_spacing: i32,
+) -> Vec<FileRow> {
+    let tab = &panel.tabs.tabs[panel.tabs.active];
+    let arranged = arrange(
+        listing,
+        tab,
+        zoom,
+        compact_icon_rows,
+        item_spacing,
+        (-1, -1),
+        panel.arranged_grid(),
+    );
+    let shown = arranged.shown.clone();
+    panel.install_arranged(arranged);
+    shown
+}
+
+/// Re-arranges rows the panel already holds, after their order, their
+/// sections or the collapse state changed without a new listing. Rows keep
+/// their selection, thumbnails and computed data. Nothing is republished when
+/// the rows shown end up as they were, so the render window and the scroll
+/// position stay put. Cursor and range-selection anchor continue to designate
+/// the same entries, or none once theirs is hidden.
 fn replace_reordered_rows(
     panel: &mut Panel,
-    mut rows: Vec<FileRow>,
+    listing: Listing,
     compact_icon_rows: bool,
     item_spacing: i32,
 ) -> bool {
-    let previous: Vec<_> = panel.rows_model.iter().map(|row| row_path(&row)).collect();
-    if rows.iter().map(row_path).eq(previous.iter().cloned()) {
+    let tab = &panel.tabs.tabs[panel.tabs.active];
+    let cursor = position_in(
+        &listing.rows,
+        row_path_at_model(&*panel.rows_model, tab.cursor),
+    );
+    let anchor = position_in(
+        &listing.rows,
+        row_path_at_model(&*panel.rows_model, tab.selection_anchor),
+    );
+    let arranged = arrange(
+        listing,
+        tab,
+        tab.zoom,
+        compact_icon_rows,
+        item_spacing,
+        (cursor, anchor),
+        panel.arranged_grid(),
+    );
+    let same_shown = panel
+        .rows_model
+        .iter()
+        .map(|row| row_path(&row))
+        .eq(arranged.shown.iter().map(row_path));
+    let same_stashed = panel
+        .stashed_rows
+        .borrow()
+        .iter()
+        .map(row_path)
+        .eq(arranged.stashed.iter().map(row_path));
+    if same_shown && same_stashed {
         return false;
     }
+    let (cursor, anchor) = (arranged.cursor, arranged.anchor);
+    panel.install_arranged(arranged);
     let tab = &mut panel.tabs.tabs[panel.tabs.active];
-    let remap = |index: i32| {
-        usize::try_from(index)
-            .ok()
-            .and_then(|index| previous.get(index))
-            .and_then(|path| rows.iter().position(|row| row_path(row) == *path))
-            .map_or(-1, |index| index as i32)
-    };
-    tab.selection_anchor = remap(tab.selection_anchor);
-    tab.cursor = remap(tab.cursor);
-    layout_rows(&mut rows, tab.zoom, compact_icon_rows, item_spacing);
-    panel.replace_rows(rows);
+    tab.cursor = cursor;
+    tab.selection_anchor = anchor;
     true
 }
 
@@ -9082,9 +9696,8 @@ fn regroup_colored_folder_panels(state: &AppState) -> bool {
             continue;
         }
 
-        let mut rows: Vec<FileRow> = panel.rows_model.iter().collect();
-        group_colored_folder_rows(&mut rows);
-        regrouped |= replace_reordered_rows(panel, rows, compact_icon_rows, item_spacing);
+        let listing = panel.listing(true);
+        regrouped |= replace_reordered_rows(panel, listing, compact_icon_rows, item_spacing);
     }
     regrouped
 }
@@ -9182,13 +9795,17 @@ fn flat_to_favnode(
     f: &FlatFav,
     annotations: &favnyr_core::annotations::AnnotationStore,
 ) -> FavNode {
+    // A network server root has no metadata of its own, yet Favnyr lists its
+    // shares like a folder. Recognised from the text alone, it is shown as a
+    // folder without waiting on the network at every refresh of the tree.
+    let server = cfg!(windows) && rfs::unc_server_root(Path::new(f.path.as_str())).is_some();
     // One metadata read answers both questions and follows directory symlinks,
     // matching navigation. Containers carry no filesystem path.
-    let metadata = (!f.is_container && !f.path.is_empty())
+    let metadata = (!f.is_container && !f.path.is_empty() && !server)
         .then(|| std::fs::metadata(&f.path).ok())
         .flatten();
-    let available = f.is_container || f.path.is_empty() || metadata.is_some();
-    let is_dir = metadata.is_some_and(|entry| entry.is_dir());
+    let available = f.is_container || f.path.is_empty() || server || metadata.is_some();
+    let is_dir = server || metadata.is_some_and(|entry| entry.is_dir());
     // A file favorite is drawn with its own icon, resolved the way the views
     // resolve one and cached by path, so a tree of them costs one extraction
     // each per session. An empty image leaves the row on its document glyph.
@@ -9198,19 +9815,7 @@ fn flat_to_favnode(
     } else {
         Image::default()
     };
-    let mut node = FavNode {
-        id: f.id.clone().into(),
-        label: f.name.clone().into(),
-        path: f.path.clone().into(),
-        is_container: f.is_container,
-        depth: f.depth,
-        expanded: f.expanded,
-        has_children: f.has_children,
-        available,
-        is_dir,
-        folder_slot: 0,
-        icon,
-    };
+    let mut node = crate::favorites_view::row(f, available, is_dir, icon);
     node.folder_slot = favorite_folder_slot(&node, annotations);
     node
 }
@@ -9465,7 +10070,10 @@ fn refresh_shell_menu(window: &MainWindow, state: &AppState, targets: &[PathBuf]
         return;
     }
     let work_dir = state.current_path();
-    match crate::shellmenu::build_for_paths(targets, &work_dir) {
+    // Entries the user turned off are left out by the build itself, before
+    // a submenu of theirs is filled.
+    let disabled = state.config.borrow().shell_menu_disabled.clone();
+    match crate::shellmenu::build_for_paths(targets, &work_dir, &disabled) {
         Some((session, entries)) => {
             // Feeds the settings' "detected entries" list.
             {
@@ -9482,14 +10090,9 @@ fn refresh_shell_menu(window: &MainWindow, state: &AppState, targets: &[PathBuf]
                     refresh_shell_ext_rows(window, state);
                 }
             }
-            // Filters out entries HIDDEN by the user (by label).
-            let disabled = state.config.borrow().shell_menu_disabled.clone();
             let mut items: Vec<ShellCtxEntry> = Vec::new();
             let mut subs: Vec<Vec<ShellCtxEntry>> = Vec::new();
             for e in &entries {
-                if disabled.iter().any(|d| d == &e.label) {
-                    continue;
-                }
                 let (has_sub, sub) = if e.children.is_empty() {
                     (false, -1)
                 } else {
@@ -9599,11 +10202,12 @@ fn scan_shell_ext(window: &MainWindow, state: &AppState) {
         targets.push(f);
     }
     let mut grew = false;
+    let disabled = state.config.borrow().shell_menu_disabled.clone();
     for t in &targets {
         // The session (IContextMenu + HMENU) is discarded immediately: here we only want
         // the LABELS, not something to invoke.
         if let Some((_session, entries)) =
-            crate::shellmenu::build_for_paths(std::slice::from_ref(t), &dir)
+            crate::shellmenu::build_for_paths(std::slice::from_ref(t), &dir, &disabled)
         {
             let mut known = state.shell_known.borrow_mut();
             for e in entries {
@@ -9625,6 +10229,13 @@ fn scan_shell_ext(window: &MainWindow, state: &AppState) {
 fn refresh_shell_ext_rows(window: &MainWindow, state: &AppState) {
     let disabled = state.config.borrow().shell_menu_disabled.clone();
     let mut labels = state.shell_known.borrow().clone();
+    // An entry turned off is no longer read from the Shell, so it is listed
+    // from the settings themselves, where it can be turned back on.
+    for label in &disabled {
+        if !labels.contains(label) {
+            labels.push(label.clone());
+        }
+    }
     labels.sort_by_key(|l| l.to_lowercase());
     let rows: Vec<ShellExtRow> = labels
         .into_iter()
@@ -10021,6 +10632,7 @@ fn recompute_ow_preview(window: &MainWindow, state: &AppState) {
         archive_dialog: false,
         args,
         default_exts: Vec::new(),
+        default_no_ext: false,
         used_exts: Vec::new(),
         use_count: 0,
         last_used: 0,
@@ -10148,13 +10760,19 @@ fn create_link_entry(
     name: &str,
     target: &str,
 ) -> Option<String> {
+    // Defensive only: the confirm button already requires both fields, so
+    // there is nothing to explain here that the disabled button has not said.
     if name.is_empty() || target.is_empty() {
         return None;
     }
     // Symlink tab checked → direct link with the exact name; otherwise .lnk shortcut.
     if window.get_create_link_symlink() {
         if !ops::is_valid_entry_name(name) {
+            // The field is checked as it is typed, so reaching this means it
+            // changed under the click. Say why rather than doing nothing: the
+            // popup stays open carrying the reason, as a creation does.
             error!(name, "invalid link name");
+            push_create_name_status(window, lang, name, EntryNameAvailability::Invalid);
             return None;
         }
         let dst = cur.join(name);
@@ -10179,12 +10797,48 @@ fn create_link_entry(
 
 /// Opens a directory after the active tab using the configured display defaults.
 fn open_dir_in_new_tab(window: &MainWindow, state: &AppState, dir: &Path) {
+    let dir = dir.to_path_buf();
+    open_dirs_in_new_tabs(window, state, std::slice::from_ref(&dir));
+}
+
+/// Opens one tab per directory, each after the previous one, and lands on the
+/// first: the tabs then read in the order they were given, and a single
+/// directory behaves exactly as it did before several became possible. The
+/// others load the first time they are shown, like tabs restored at startup.
+fn open_dirs_in_new_tabs(window: &MainWindow, state: &AppState, dirs: &[PathBuf]) {
     let default_display = TabDisplayDefaults::from(&*state.config.borrow());
     let opened = state.with_tabs_mut(|book| {
-        let a = book.open_after_active(dir.to_path_buf(), default_display);
-        book.tabs[a].current_path.clone()
+        let at = book.open_all_after_active(dirs, default_display)?;
+        Some(book.tabs[at].current_path.clone())
     });
-    load_directory(window, state, &opened, false);
+    if let Some(dir) = opened {
+        load_directory(window, state, &dir, false);
+    }
+}
+
+/// The folders a "new tab" request names, in view order and without repeats:
+/// a folder is itself, a file is the folder holding it. Shared by the menu
+/// entry, which words itself from how many there are, and by the action that
+/// opens them, so the count can never promise more than the opening delivers.
+/// An empty selection keeps the folder in view, the only target left.
+fn new_tab_targets(state: &AppState, selection: &[PathBuf]) -> Vec<PathBuf> {
+    let current = state.current_path();
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    for path in selection {
+        let dir = directory_target(path).unwrap_or_else(|| {
+            path.parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| current.clone())
+        });
+        if seen.insert(reservation_key(&dir)) {
+            targets.push(dir);
+        }
+    }
+    if targets.is_empty() {
+        targets.push(current);
+    }
+    targets
 }
 
 /// If `path` is a Windows `.lnk` shortcut pointing to a FOLDER, opens it
@@ -10485,6 +11139,54 @@ fn launch_failure_message(lang: Lang, name: &str, failure: &actions::EarlyFailur
     }
 }
 
+/// Whether the destination manifestly cannot hold what the scan measured,
+/// with the sentence that says so.
+///
+/// `None` lets the operation start. The check refuses only what is certain:
+/// the measured size is what the sources occupy, which is an estimate of what
+/// will be written and never the exact figure. A sparse file or a volume that
+/// compresses writes less, many small files on a volume with large blocks
+/// write more, so nothing is added to the comparison and nothing is shaved
+/// off it.
+///
+/// A replaced target is not counted as space regained, because it is not: the
+/// existing file goes to the trash, which sits on that same volume and gives
+/// nothing back.
+fn destination_too_small(
+    volumes: &[favnyr_core::places::Place],
+    items: &[(PathBuf, PathBuf, Placement)],
+    sizes: &[u64],
+    copying: bool,
+    lang: Lang,
+) -> Option<String> {
+    let destination = items.first()?.1.parent()?;
+    let target = favnyr_core::places::volume_holding(volumes, destination)?;
+    // A volume reporting nothing free is a volume nobody measured, a share
+    // among them. There is then nothing to compare against.
+    let free = (target.free_bytes > 0).then_some(target.free_bytes)?;
+    // Only what crosses a volume boundary has to be written. A move inside
+    // one volume renames its entries and writes nothing.
+    let needed: u64 = items
+        .iter()
+        .zip(sizes)
+        .filter(|((source, _, _), _)| {
+            copying
+                || favnyr_core::places::volume_holding(volumes, source).map(|volume| &volume.path)
+                    != Some(&target.path)
+        })
+        .map(|(_, size)| *size)
+        .sum();
+    if needed <= free {
+        return None;
+    }
+    let units = i18n::size_units(lang);
+    Some(
+        i18n::tr(lang, "op_destination_too_small")
+            .replace("{needed}", &rfs::format_size(needed, units))
+            .replace("{free}", &rfs::format_size(free, units)),
+    )
+}
+
 /// Above this many files, opening them all is put to the user first. Each one
 /// starts an application, so a selection made with Ctrl+A and an Enter pressed
 /// out of habit would otherwise start a few hundred at once. The figure is the
@@ -10561,6 +11263,7 @@ fn open_ow_create(window: &MainWindow, state: &AppState, program: &str, name: &s
     window.set_ow_popup_is_store(false); // creation = command with an executable
     window.set_ow_popup_args(SharedString::new());
     window.set_ow_popup_default_ext(SharedString::new());
+    window.set_ow_popup_default_no_ext(false);
     window.set_ow_popup_used_ext(SharedString::new());
     window.set_ow_popup_elevated(false); // unchecked by default
     window.set_ow_popup_ctx_file(false); // not pinned by default
@@ -10569,7 +11272,6 @@ fn open_ow_create(window: &MainWindow, state: &AppState, program: &str, name: &s
     window.set_ow_popup_ctx_ext(openers::CTX_EXT_ALL.into());
     window.set_ow_popup_ctx_dir(false);
     window.set_ow_popup_ctx_bg(false);
-    window.set_ow_popup_add(true);
     recompute_ow_preview(window, state);
     window.set_ow_popup_open(true);
     window.set_ow_popup_focus_armed(true);
@@ -10589,14 +11291,7 @@ fn push_favorites_ui(window: &MainWindow, state: &AppState) {
     window.set_fav_can_collapse(fav.any_expanded());
 
     // Popup dropdown: "Root" + all indented containers.
-    let mut labels: Vec<SharedString> =
-        vec![i18n::tr(state.config.borrow().language, "fav_popup_root").into()];
-    let mut ids: Vec<String> = vec![String::new()];
-    for (id, name, depth) in fav.containers() {
-        let indent = "   ".repeat(depth.max(0) as usize);
-        labels.push(format!("{indent}{name}").into());
-        ids.push(id);
-    }
+    let (ids, labels) = crate::favorites_view::containers(&fav, state.config.borrow().language);
     window.set_fav_container_labels(ModelRc::new(VecModel::from(labels)));
     *state.fav_container_ids.borrow_mut() = ids;
 }
@@ -10606,7 +11301,8 @@ fn push_favorites_ui(window: &MainWindow, state: &AppState) {
 /// file is launched instead of being navigated, and never stands in for the
 /// folder around it.
 fn resolve_fav_dir(window: &MainWindow, p: &Path, lang: Lang) -> Option<PathBuf> {
-    if p.is_dir() {
+    // A network server root counts, as Favnyr lists its shares.
+    if rfs::is_listable(p) {
         return Some(p.to_path_buf());
     }
     notice(
@@ -10625,6 +11321,34 @@ fn resolve_sidebar_place_dir(path: &str) -> Option<PathBuf> {
         return None;
     }
     (favnyr_core::places::is_network_path(&path) || path.is_dir()).then_some(path)
+}
+
+/// The folder a place dragged out of the side panel stands for. Only folders,
+/// the home folder, drives and network places can be dragged; the trash,
+/// portable devices and unmounted volumes have no path to open or bookmark.
+fn dragged_place_dir(path: &str, kind: i32) -> Option<PathBuf> {
+    if matches!(kind, 0 | 1 | 2 | 4) {
+        resolve_sidebar_place_dir(path)
+    } else {
+        None
+    }
+}
+
+/// Address of the toolkit the interface is built with, credited on the About
+/// page of the settings.
+const SLINT_ADDRESS: &str = "https://slint.dev";
+
+/// Web addresses of the About page, in the order it lists them: the latest
+/// release, the issue tracker, then the interface toolkit. The first two
+/// derive from the repository declared in the package manifest, so they
+/// follow it if the project moves.
+fn about_links() -> [String; 3] {
+    let repository = env!("CARGO_PKG_REPOSITORY").trim_end_matches('/');
+    [
+        format!("{repository}/releases/latest"),
+        format!("{repository}/issues"),
+        SLINT_ADDRESS.to_owned(),
+    ]
 }
 
 /// Opens a new default tab at an exact gap in any existing view.
@@ -10724,7 +11448,8 @@ enum FavAction {
 /// Classifies a favorite target by what it is. `None` once it is gone, which
 /// includes a path that exists as neither, such as a dangling symlink.
 fn fav_action_for(path: PathBuf) -> Option<FavAction> {
-    if path.is_dir() {
+    // A network server root is entered like a folder, its shares listed.
+    if rfs::is_listable(&path) {
         return Some(FavAction::Enter(path));
     }
     if path.is_file() {
@@ -10798,8 +11523,11 @@ fn favorite_path_is_directory(path: &Path) -> bool {
 /// as a directory. The two behave differently once there, a directory being
 /// navigated where a file is launched, but both are worth bookmarking.
 /// Loading and manipulating older entries stays independent of this gate.
+///
+/// A network server root (`\\HOST`) counts as an existing folder: Favnyr lists
+/// its shares, although the file system knows it as no directory at all.
 fn favorite_target_exists(path: &Path) -> bool {
-    path.exists()
+    rfs::is_listable(path) || path.exists()
 }
 
 /// Inserts validated targets in order, ignoring paths already in the container.
@@ -10892,32 +11620,8 @@ fn open_fav_save_popup(window: &MainWindow, state: &AppState, mut paths: Vec<Pat
     window.set_fav_save_alias(alias.into());
     window.set_fav_container_index(0);
     window.set_fav_save_open(true);
-    window.set_fav_save_focus_armed(true);
 }
 
-/// Height of a favorites tree row (30px) + spacing (1px) = the vertical
-/// pitch, MUST match the rendering (FavPanel: height 30 + spacing 1).
-const FAV_ROW_PITCH: f32 = 31.0;
-
-/// From the drag geometry (cursor y, source row top y, source
-/// index), computes `(target index, zone)` — zone 0 = before · 1 = inside · 2 = after.
-fn fav_drag_target(cur_y: f32, row_top: f32, row_idx: i32, count: i32) -> (i32, i32) {
-    if count <= 0 {
-        return (0, 1);
-    }
-    let list_origin = row_top - row_idx as f32 * FAV_ROW_PITCH;
-    let hovered = (cur_y - list_origin) / FAV_ROW_PITCH;
-    let ti = (hovered.floor() as i32).clamp(0, count - 1);
-    let frac = hovered - hovered.floor();
-    let zone = if frac < 0.33 {
-        0
-    } else if frac > 0.66 {
-        2
-    } else {
-        1
-    };
-    (ti, zone)
-}
 /// A release outside the visible favorites tree has no reorder target. The
 /// geometric helper clamps by design for edge scrolling, so this semantic gate
 /// must run before its result is allowed to mutate the tree.
@@ -10934,48 +11638,12 @@ fn fav_drop_target(
 /// Applies a node move based on the computed target/zone. Returns
 /// `true` if the tree changed.
 fn fav_perform_move(state: &AppState, src_id: &str, target_index: i32, zone: i32) -> bool {
-    let mut fav = favorites_for_update(state);
-    let (target_id, target_is_container) = {
-        let flat = fav.flatten();
-        match flat.get(target_index.max(0) as usize) {
-            Some(t) => (t.id.clone(), t.is_container),
-            None => return false,
-        }
-    };
-    if target_id == src_id {
-        return false;
-    }
-    let target_parent = fav
-        .nodes
-        .iter()
-        .find(|n| n.id == target_id)
-        .map(|n| n.parent.clone())
-        .unwrap_or_default();
-    if zone == 1 && target_is_container {
-        // Drop INSIDE the container (at the end) + expand it to see the result.
-        let ok = fav.move_node(src_id, &target_id, None);
-        if ok {
-            fav.set_expanded(&target_id, true);
-        }
-        ok
-    } else if zone == 0 {
-        // Insert BEFORE the target (same parent).
-        fav.move_node(src_id, &target_parent, Some(&target_id))
-    } else {
-        // Insert AFTER the target = before its next sibling (or at the end).
-        let siblings: Vec<String> = fav
-            .nodes
-            .iter()
-            .filter(|n| n.parent == target_parent)
-            .map(|n| n.id.clone())
-            .collect();
-        let before = siblings
-            .iter()
-            .position(|id| *id == target_id)
-            .and_then(|p| siblings.get(p + 1))
-            .cloned();
-        fav.move_node(src_id, &target_parent, before.as_deref())
-    }
+    crate::favorites_view::perform_move(
+        &mut favorites_for_update(state),
+        src_id,
+        target_index,
+        zone,
+    )
 }
 
 /// ASYNCHRONOUS initial population of the panels. The window is displayed
@@ -10988,30 +11656,40 @@ fn fav_perform_move(state: &AppState, src_id: &str, target_index: i32, zone: i32
 fn initial_populate_async(window: &MainWindow, state: &AppState) {
     // Jobs frozen on the UI thread (path + view settings of the active tab).
     let active = *state.active_panel.borrow();
-    let mut jobs: Vec<(usize, PathBuf, bool, SortState, GroupMode, bool)> = Vec::new();
+    let mut jobs: Vec<InitialListingJob> = Vec::new();
+    let mut previews: Vec<usize> = Vec::new();
     {
         let folder_state = folder_state_now(state);
         let mut panels = state.panels.borrow_mut();
         for (i, p) in panels.iter_mut().enumerate() {
-            if p.tabs.group_page().is_some() {
+            if !p.tabs.shows_listing() {
                 p.pending_initial = false;
+                if p.tabs.active_preview().is_some() {
+                    previews.push(i);
+                }
                 continue;
             }
             p.pending_initial = true;
             let t = &p.tabs.tabs[p.tabs.active];
-            jobs.push((
-                i,
-                t.current_path.clone(),
-                t.show_hidden,
-                t.sort,
-                t.group_mode,
-                folder_state.is_manual(&t.current_path),
-            ));
+            let manual_order = folder_state.is_manual(&t.current_path);
+            jobs.push(InitialListingJob {
+                panel: i,
+                path: t.current_path.clone(),
+                show_hidden: t.show_hidden,
+                sort: t.sort,
+                group_mode: t.group_mode,
+                sections: effective_sections(t.group, manual_order),
+                manual_order,
+            });
         }
     }
-    if let Some(index) = jobs.iter().position(|job| job.0 == active) {
+    if let Some(index) = jobs.iter().position(|job| job.panel == active) {
         let a = jobs.remove(index);
         jobs.insert(0, a);
+    }
+    // Views reopened on a preview read their file instead of a folder.
+    for panel in previews {
+        preview::show(window, state, panel);
     }
     // Empty panels pushed right away → the display no longer waits on the network.
     update_panels_ui(window, state);
@@ -11041,17 +11719,19 @@ fn initial_populate_async(window: &MainWindow, state: &AppState) {
     }
     let weak = window.as_weak();
     std::thread::spawn(move || {
-        for (idx, path, show_hidden, sort, group, manual_order) in jobs {
+        for InitialListingJob {
+            panel: idx,
+            path,
+            show_hidden,
+            sort,
+            group_mode,
+            sections,
+            manual_order,
+        } in jobs
+        {
             let res = match rfs::list_dir_counted(&path, show_hidden || manual_order) {
                 Ok((mut entries, hidden)) => {
-                    rfs::sort_with_secondary(
-                        &mut entries,
-                        sort.column,
-                        sort.order,
-                        group,
-                        sort.secondary,
-                        mtime_offset(),
-                    );
+                    sort_entries(&mut entries, sort, group_mode, sections);
                     Ok((entries, hidden))
                 }
                 Err(err) => {
@@ -11106,8 +11786,8 @@ fn apply_initial_listing(
         }
         let big_icon = tab.preview;
         let grid = tab.item_arrangement == ItemArrangement::Grid;
-        let zoom = tab.zoom;
         let group_mode = tab.group_mode;
+        let sections = effective_sections(tab.group, manual_order);
         let show_hidden = tab.show_hidden;
         p.pending_initial = false;
         p.listing_failed = res.is_err();
@@ -11118,7 +11798,7 @@ fn apply_initial_listing(
                 }
                 let parent_display = path.display().to_string();
                 let now = now_unix();
-                let rows = entries_to_rows(
+                let listing = entries_to_rows(
                     &entries,
                     &parent_display,
                     &RowContext {
@@ -11126,16 +11806,16 @@ fn apply_initial_listing(
                         now_unix: now,
                         big_icon,
                         grid,
-                        zoom,
                         compact_icon_rows,
-                        item_spacing,
-                        group_mode: effective_group_mode(group_mode, manual_order),
+                        colored_folders: effective_group_mode(group_mode, manual_order)
+                            == GroupMode::ColoredFoldersFirst,
+                        sections,
                         annotations: &annotations_now(state),
                         thumb_cache: Some(&state.thumb_cache),
                     },
                 );
                 folder_stats::remember_entries(state, p, &entries);
-                p.replace_rows(rows);
+                arrange_rows(p, listing, -1, -1, compact_icon_rows, item_spacing);
                 p.hidden_count = hidden_count;
                 p.unavailable = false;
                 p.last_recovery = None;
@@ -11254,7 +11934,7 @@ fn relist_panel(state: &AppState, i: usize) {
     let Some(panel) = panels.get_mut(i) else {
         return;
     };
-    if panel.search.is_some() || panel.tabs.group_page().is_some() {
+    if panel.search.is_some() || !panel.tabs.shows_listing() {
         return;
     }
     panel.pending_initial = false; // fresher than the initial population
@@ -11268,7 +11948,7 @@ fn relist_panel(state: &AppState, i: usize) {
     let manual_order = folder_state_now(state).is_manual(&path);
     let big_icon = panel.tabs.tabs[panel.tabs.active].preview;
     let grid = panel.tabs.tabs[panel.tabs.active].item_arrangement == ItemArrangement::Grid;
-    let zoom = panel.tabs.tabs[panel.tabs.active].zoom;
+    let sections = effective_sections(panel.tabs.tabs[panel.tabs.active].group, manual_order);
     let ext_on = panel.tabs.tabs[panel.tabs.active].ext_filter_on;
     let ext_txt = panel.tabs.tabs[panel.tabs.active].ext_filter.clone();
     let same_dir = panel.displayed_path == path;
@@ -11295,14 +11975,7 @@ fn relist_panel(state: &AppState, i: usize) {
     };
     match rfs::list_dir_counted(&path, show_hidden || manual_order) {
         Ok((mut entries, hidden_count)) => {
-            rfs::sort_with_secondary(
-                &mut entries,
-                sort.column,
-                sort.order,
-                group_mode,
-                sort.secondary,
-                mtime_offset(),
-            );
+            sort_entries(&mut entries, sort, group_mode, sections);
             if manual_order {
                 apply_manual_order(state, &path, &mut entries, show_hidden);
             }
@@ -11312,7 +11985,11 @@ fn relist_panel(state: &AppState, i: usize) {
             apply_ext_filter(&mut entries, ext_on, &ext_txt);
             let parent_display = path.display().to_string();
             let now = now_unix();
-            let mut rows = entries_to_rows(
+            let Listing {
+                mut rows,
+                sections: runs,
+                colored_folders: colored,
+            } = entries_to_rows(
                 &entries,
                 &parent_display,
                 &RowContext {
@@ -11320,10 +11997,10 @@ fn relist_panel(state: &AppState, i: usize) {
                     now_unix: now,
                     big_icon,
                     grid,
-                    zoom,
                     compact_icon_rows,
-                    item_spacing,
-                    group_mode: effective_group_mode(group_mode, manual_order),
+                    colored_folders: effective_group_mode(group_mode, manual_order)
+                        == GroupMode::ColoredFoldersFirst,
+                    sections,
                     annotations: &annotations_now(state),
                     thumb_cache: Some(&state.thumb_cache),
                 },
@@ -11353,7 +12030,18 @@ fn relist_panel(state: &AppState, i: usize) {
                 .map(|index| index as i32)
                 .unwrap_or(-1);
             folder_stats::remember_entries(state, panel, &entries);
-            panel.replace_rows(rows);
+            let (anchor, _) = arrange_rows(
+                panel,
+                Listing {
+                    rows,
+                    sections: runs,
+                    colored_folders: colored,
+                },
+                anchor,
+                anchor,
+                compact_icon_rows,
+                item_spacing,
+            );
             let active = panel.tabs.active;
             panel.tabs.tabs[active].selection_anchor = anchor;
             panel.tabs.tabs[active].cursor = anchor;
@@ -11402,8 +12090,9 @@ fn recheck_unavailable_panels(window: &MainWindow, state: &AppState) {
 /// active panel's current path (the model rebinding is implicit,
 /// via update_panels_ui which pushes the updated PanelViews).
 fn switch_active_panel(window: &MainWindow, state: &AppState) {
-    if state.with_tabs(|book| book.group_page().is_some()) {
+    if !state.with_tabs(TabBook::shows_listing) {
         state.watcher_gen.fetch_add(1, Ordering::SeqCst);
+        preview::show(window, state, *state.active_panel.borrow());
         update_panels_ui(window, state);
         return;
     }
@@ -11439,6 +12128,11 @@ fn install_nav_callback(window: &MainWindow, state: &AppState, action: NavAction
         let Some(w) = weak.upgrade() else { return };
         match action {
             NavAction::Back => {
+                // Back from a preview leaves it, like the key that opened it.
+                if st.with_tabs(|book| book.active_preview().is_some()) {
+                    preview::dismiss_active(&w, &st);
+                    return;
+                }
                 // Folder we're LEAVING: if it's a direct child of the target, we
                 // re-select it there ("where we came from", like Explorer).
                 let left = st.current_path();
@@ -11461,6 +12155,11 @@ fn install_nav_callback(window: &MainWindow, state: &AppState, action: NavAction
                 }
             }
             NavAction::Parent => {
+                // Up from a previewed file is the folder that holds it.
+                if st.with_tabs(|book| book.active_preview().is_some()) {
+                    preview::show_in_folder(&w, &st);
+                    return;
+                }
                 let cur = st.current_path();
                 // `Path::parent()`, or server root for a share root
                 // `\\HOST\share`, for which `Path::parent()` returns `None`.
@@ -11479,6 +12178,14 @@ fn install_nav_callback(window: &MainWindow, state: &AppState, action: NavAction
                 load_directory(&w, &st, &home, true);
             }
             NavAction::Refresh => {
+                // A refresh re-arms every watcher, those of the previews
+                // included, which an eject had released.
+                preview::resume_watches(&st);
+                // F5 on a preview reads its file again.
+                if st.with_tabs(|book| book.active_preview().is_some()) {
+                    preview::reload(&w, &st, *st.active_panel.borrow());
+                    return;
+                }
                 // F5 = force a refresh: clears the recursive mtime + size caches
                 // → recompute. Navigation, on the other hand, keeps them (no flicker).
                 if !drain_thumbnail_invalidations(&st) {
@@ -11511,7 +12218,25 @@ fn install_nav_callback(window: &MainWindow, state: &AppState, action: NavAction
 
 // ---------- Navigation and listing ----------
 
+/// Shows, in the view that asked for it, an address no filesystem call can
+/// reach. The view keeps its folder: a tab holding anything but a path would
+/// leave its trail, its parent folder and its saved session describing a place
+/// that does not exist.
+fn show_foreign_uri(window: &MainWindow, state: &AppState, uri: &str) {
+    window.set_foreign_uri(uri.into());
+    window.set_foreign_uri_panel(*state.active_panel.borrow() as i32);
+}
+
+/// Takes that message away, which every navigation does.
+fn clear_foreign_uri(window: &MainWindow) {
+    if !window.get_foreign_uri().is_empty() {
+        window.set_foreign_uri(SharedString::new());
+        window.set_foreign_uri_panel(-1);
+    }
+}
+
 fn load_directory(window: &MainWindow, state: &AppState, target: &Path, push_history: bool) {
+    clear_foreign_uri(window);
     let display = TabDisplayDefaults::from(&*state.config.borrow());
     state.with_tabs_mut(|book| {
         if book.group_page().is_some() {
@@ -11520,6 +12245,13 @@ fn load_directory(window: &MainWindow, state: &AppState, target: &Path, push_his
             book.open(target.to_path_buf(), display);
         } else {
             book.select(book.active);
+            // Going anywhere from a preview turns it back into a folder tab.
+            // Showing the tab again, which loads its own folder without
+            // history, keeps it a preview.
+            let tab = &mut book.tabs[book.active];
+            if tab.preview_file.is_some() && (push_history || tab.current_path != target) {
+                tab.stop_previewing();
+            }
         }
     });
     search::clear(state, *state.active_panel.borrow());
@@ -11609,12 +12341,7 @@ fn tear_off_view(state: &AppState, src: usize, at: (i32, i32)) -> bool {
             return false;
         }
         let view = &panels[src];
-        let dirs: Vec<_> = view
-            .tabs
-            .tabs
-            .iter()
-            .map(|tab| tab.current_path.clone())
-            .collect();
+        let dirs: Vec<_> = view.tabs.tabs.iter().map(tabs::native_location).collect();
         (dirs, panel_to_state(view))
     };
     if actions::spawn_detached_view(&saved, &dirs, Some(at)).is_err() {
@@ -11646,7 +12373,7 @@ fn serialize_tab(tab: &Tab, drop: (i32, i32)) -> String {
         // directions stay compatible between instances of different versions:
         // an older receiver ignores fields it does not know, while a newer
         // receiver falls back when one is absent.
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         tab.current_path.display(),
         tab.sort.column.code(),
         u8::from(matches!(tab.sort.order, SortOrder::Asc)),
@@ -11670,6 +12397,13 @@ fn serialize_tab(tab: &Tab, drop: (i32, i32)) -> String {
                 .is_none_or(|s| matches!(s.order, SortOrder::Asc))
         ),
         u8::from(tab.sort.secondary.is_some_and(|s| s.group_dates_by_day)),
+        // The previewed file, by name in the folder above: Windows names,
+        // the only ones sent this way, hold no tab.
+        tab.preview_file
+            .as_deref()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_default(),
     )
 }
 
@@ -11709,10 +12443,19 @@ fn deserialize_tab(payload: &str) -> Option<(Tab, Option<(i32, i32)>)> {
             zoom: p.get(8).and_then(|z| z.parse().ok()),
             show_hidden: p[4] == "1",
             group_mode: GroupMode::from_code(p[5]).unwrap_or(GroupMode::FoldersFirst),
+            // The legacy transfer payload predates sections; a tab received
+            // this way starts flat.
+            group: favnyr_core::fs::GroupSettings::default(),
             item_arrangement: p
                 .get(9)
                 .map_or(ItemArrangement::List, |s| ItemArrangement::from_code(s)),
             grid_zoom: p.get(10).and_then(|z| z.parse().ok()),
+            // A previewed file, by name in the folder; absent from a sender
+            // that predates previews. The name is checked as a workspace's.
+            preview_file: p
+                .get(14)
+                .filter(|name| !name.is_empty())
+                .map(|name| (*name).to_owned()),
         },
     );
     let drop = match (p.get(6), p.get(7)) {
@@ -11819,7 +12562,7 @@ fn screen_to_window_logical(window: &MainWindow, x: i32, y: i32) -> (f32, f32) {
 /// Insertion point (panel, gap) for a received tab, from the screen
 /// drop point `(sx, sy)` in physical pixels. The geometry relies solely on the
 /// container exported by Slint, the fractional rectangles (`panel_rects`),
-/// the tab widths (`tab_layout`), and the scroll reported by
+/// the tab widths of the bar's projection, and the scroll reported by
 /// `panel-tabs-scrolled`. `gap = None` denotes an insertion at the end of the bar.
 fn locate_tab_drop(
     window: &MainWindow,
@@ -11956,6 +12699,7 @@ fn clear_external_file_hover(window: &MainWindow) {
         window.set_file_drag_selection_can_favorite(false);
         window.set_file_drag_target_panel(-1);
         window.set_file_drag_target_row(-1);
+        window.set_file_drag_target_tab(-1);
         window.set_file_drag_target_folder(false);
         window.set_file_drag_target_exec(false);
         window.set_file_drag_target_invalid(false);
@@ -12000,8 +12744,11 @@ fn on_external_file_drop(
         return;
     }
     let target_row = window.get_file_drag_target_row();
+    let target_tab = window.get_file_drag_target_tab();
     let target = target_panel as usize;
-    let target_info = if target_row >= 0 {
+    let target_info = if target_tab >= 0 {
+        panel_tab_dir(state, target, target_tab as usize).map(|path| (path, true))
+    } else if target_row >= 0 {
         panel_path_at_row(state, target, target_row as usize).map(|path| {
             let is_dir = panel_folder_at_row(state, target, target_row as usize).is_some();
             (path, is_dir)
@@ -12044,6 +12791,7 @@ fn on_external_file_drop(
     window.set_file_drop_src_panel(-1);
     window.set_file_drop_target_panel(target_panel);
     window.set_file_drop_target_row(target_row);
+    window.set_file_drop_target_tab(target_tab);
 
     let (wx, wy) = screen_to_window_logical(window, screen_x, screen_y);
     window.set_file_drop_menu_open(false);
@@ -12121,6 +12869,24 @@ fn split_with_path(
     new_first: bool,
 ) -> bool {
     let default_display = TabDisplayDefaults::from(&*state.config.borrow());
+    split_with_tab(
+        state,
+        Tab::new(path, default_display),
+        target_panel,
+        dir,
+        new_first,
+    )
+}
+
+/// Splits a target view with a new view holding `tab`, which becomes the
+/// active view. The new view inherits the target chrome.
+fn split_with_tab(
+    state: &AppState,
+    tab: Tab,
+    target_panel: usize,
+    dir: SplitDir,
+    new_first: bool,
+) -> bool {
     let mut panels = state.panels.borrow_mut();
     if target_panel >= panels.len() || panels.len() >= MAX_PANELS {
         return false;
@@ -12130,12 +12896,7 @@ fn split_with_path(
     let inherited_cols = panels[target_panel].columns.clone();
     let inherited_mode = panels[target_panel].tab_bar_mode;
     let inherited_vbar = panels[target_panel].vbar_user_w;
-    let mut panel = Panel::from_tab(
-        Tab::new(path, default_display),
-        inherited_cols,
-        inherited_mode,
-        inherited_vbar,
-    );
+    let mut panel = Panel::from_tab(tab, inherited_cols, inherited_mode, inherited_vbar);
     panel.tab_bar_restore_mode = panels[target_panel].tab_bar_restore_mode;
     if !state
         .layout
@@ -12260,6 +13021,76 @@ fn entry_name_availability(parent: &Path, name: &str) -> EntryNameAvailability {
     }
 }
 
+/// Name offered for a new entry of `parent`: `{base}{extension}`, or the
+/// first `{base} (N){extension}` that nothing uses yet, on disk or as the
+/// destination of an operation in flight. The popup it pre-fills still
+/// checks it live, so a folder that cannot be read keeps the plain name.
+fn proposed_entry_name(state: &AppState, parent: &Path, base: &str, extension: &str) -> String {
+    proposed_name(base, extension, |name| {
+        match std::fs::symlink_metadata(parent.join(name)) {
+            Ok(_) => Some(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Some(!state.ops.is_reserved(&parent.join(name)))
+            }
+            Err(_) => None,
+        }
+    })
+}
+
+/// Opens the New file popup to save clipboard text in `folder`, under a name
+/// nothing uses yet. The text travels with the popup, which forgets it when
+/// it closes, and is written by its confirmation like any other creation.
+fn offer_text_file(window: &MainWindow, state: &AppState, folder: &Path, text: String) {
+    let lang = state.snapshot_config().language;
+    let name = proposed_entry_name(state, folder, &i18n::tr(lang, "paste_text_name"), ".txt");
+    info!(len = text.len(), "clipboard text offered as a new file");
+    window.set_create_kind(5);
+    window.set_create_target(SharedString::new());
+    window.set_create_preview(text_preview(&text).into());
+    window.set_create_content(text.into());
+    window.set_create_name(name.into());
+    window.set_create_popup_open(true);
+}
+
+/// One line standing for a text in a popup: its start, line breaks and runs
+/// of blanks shown as single spaces, cut with an ellipsis. Only the start is
+/// read, so a long text costs no more than a short one.
+fn text_preview(text: &str) -> String {
+    const SHOWN: usize = 120;
+    let start: String = text.chars().take(SHOWN * 4).collect();
+    let flat = start.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.char_indices().nth(SHOWN) {
+        Some((cut, _)) => format!("{}…", &flat[..cut]),
+        // Text left unread beyond the start, unless it is only blanks.
+        None if !text[start.len()..].trim_start().is_empty() => format!("{flat}…"),
+        None => flat,
+    }
+}
+
+/// Rule behind [`proposed_entry_name`], isolated from the filesystem:
+/// `available` answers `None` when it cannot tell.
+fn proposed_name(
+    base: &str,
+    extension: &str,
+    mut available: impl FnMut(&str) -> Option<bool>,
+) -> String {
+    let plain = format!("{base}{extension}");
+    if ops::check_file_name(&plain).is_err() || available(&plain) != Some(false) {
+        return plain;
+    }
+    // Keep probing bounded on unavailable folders. The normal live validation
+    // still rejects the final proposal if no available name can be found.
+    for index in 2..=1000 {
+        let candidate = format!("{base} ({index}){extension}");
+        match available(&candidate) {
+            Some(true) => return candidate,
+            Some(false) => {}
+            None => return plain,
+        }
+    }
+    plain
+}
+
 /// Publishes a verdict on the typed name to the Create popup: what the confirm
 /// button may do, and what the user is told. Single point of truth for the
 /// three places that judge the name — the live check on each keystroke and the
@@ -12302,6 +13133,21 @@ fn name_error_text(lang: Lang, name: &str, availability: EntryNameAvailability) 
             }
         },
     }
+}
+
+/// Refuses a rename while a running operation reads, removes or writes the
+/// item, a folder holding it or an item inside it, and tells why. Operations
+/// working elsewhere never hold a rename back.
+fn rename_blocked_by_operation(window: &MainWindow, state: &AppState, path: &Path) -> bool {
+    if !state.ops.touches(&[path.to_path_buf()]) {
+        return false;
+    }
+    warn!(path = %path.display(), "rename: item in use by a running operation");
+    show_notice(
+        window,
+        i18n::tr(state.snapshot_config().language, "op_paths_busy"),
+    );
+    true
 }
 
 /// `rename_name_status` accounting for the operations in flight. Kept apart
@@ -12394,118 +13240,214 @@ fn byte_offset(len: usize) -> i32 {
     len.min(i32::MAX as usize) as i32
 }
 
-/// Advances the `PasteJob`: opens the popup for the next conflict, or
-/// executes the operation if all conflicts are resolved.
-/// Resolves a conflict by **overwriting**: the target keeps its original name and will be
-/// replaced (the worker removes the existing item before the copy). Safeguard: a
-/// "self-overwrite" (copying a file into its own folder) is
-/// ignored — never delete the source.
-fn resolve_replace(job: &mut PasteJob, src: PathBuf) {
-    let Some(name) = src.file_name() else { return };
-    let target = job.dst_dir.join(name);
-    // Case-insensitively on Windows: paths reaching a paste can come from
-    // another application's clipboard, which spells them however it likes. An
-    // exact comparison would let a differently-spelled self-overwrite through,
-    // and this branch is the one that has the source deleted.
-    if ops::paths_equal(&target, &src) {
-        return; // copy onto itself → we don't overwrite (the item is simply skipped)
+/// What faces what when `src` is pasted at `target`, a name already taken.
+fn conflict_kind(job: &PasteJob, src: &Path, target: &Path) -> ConflictKind {
+    // Only another name makes sense when replacing or merging would act on
+    // something else than what was in the folder: the source itself, copied
+    // into its own folder (compared case-insensitively on Windows, since a
+    // path from another application's clipboard is spelled as it likes); an
+    // item this same paste already sends there; a destination a running
+    // operation reserves without having written it; or a folder holding the
+    // pasted one, which a merge would write while reading it.
+    if src
+        .parent()
+        .is_some_and(|parent| ops::paths_equal(parent, &job.dst_dir))
+        || job.claims(target)
+        || ops::is_within(src, target)
+    {
+        return ConflictKind::RenameOnly;
     }
-    // An earlier item of this same paste already aims there. "Replace" means
-    // replacing what was in the folder, never what this operation has just put
-    // there: honouring it would make the second copy destroy the first, and the
-    // user would end up with one file where they pasted two. The popup no
-    // longer offers it (see `advance_paste`); this refuses it outright, since
-    // "Replace all" walks the queue without asking again.
-    if job.claims(&target) {
-        return;
+    let Ok(existing) = std::fs::symlink_metadata(target) else {
+        return ConflictKind::RenameOnly;
+    };
+    // The pasted side follows a link (a link to a folder pastes like one);
+    // the existing side does not, so nothing is ever merged through a link.
+    match (src.is_dir(), existing.is_dir()) {
+        (true, true) => ConflictKind::Folders,
+        (false, false) => ConflictKind::Files,
+        _ => ConflictKind::Mixed,
     }
-    job.resolved.push((src, target, true));
 }
 
-fn advance_paste(window: &MainWindow, state: &AppState) {
-    enum Step {
-        Conflict {
-            original: String,
-            suggested: String,
-            rename_only: bool,
-            is_dir: bool,
-        },
-        Execute(Box<PasteJob>),
-    }
-    let step = {
-        let mut guard = state.paste_job.borrow_mut();
-        if guard.is_none() {
-            return;
-        }
-        let has_pending = guard
-            .as_ref()
-            .map(|j| !j.pending.is_empty())
-            .unwrap_or(false);
-        if has_pending {
-            let job = guard.as_mut().unwrap();
-            let src = job.pending.pop_front().unwrap();
-            let name = src
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            // The suggestion must also clear the destinations this same paste
-            // has already resolved, none of which exist on disk yet.
-            let base = job.dst_dir.join(&name);
-            let suggested =
-                ops::unique_sibling_where(&base, |p| target_taken(state, p) || job.claims(p))
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| name.clone());
-            // Copy WITHIN THE SAME FOLDER (src already in dst_dir): overwrite =
-            // destroy the source (neutralized), skip = cancel → only
-            // renaming makes sense. We therefore hide Replace/Skip.
-            // Renaming is the only meaningful answer in two cases: copying
-            // within the folder the item already sits in — where replacing
-            // would destroy the source and skipping equals cancelling — and a
-            // destination an earlier item of this same paste already owns,
-            // where replacing would destroy that one. Same reasoning as the
-            // rename dialog, which never offers "Force replace" for a
-            // destination a running operation has reserved.
-            let rename_only = src
-                .parent()
-                .is_some_and(|parent| ops::paths_equal(parent, &job.dst_dir))
-                || job.claims(&base);
-            // `is_dir()` deliberately follows a symlink if present: in the
-            // dialog, a link to a folder is handled like a folder.
-            let is_dir = src.is_dir();
-            job.current = Some(src);
-            Step::Conflict {
-                original: name,
-                suggested,
-                rename_only,
-                is_dir,
-            }
-        } else {
-            Step::Execute(Box::new(guard.take().unwrap()))
-        }
+/// A free name for keeping `base` and the pasted item both: free on disk,
+/// for the running operations and for the items this paste already placed.
+fn free_target(state: &AppState, job: &PasteJob, base: &Path) -> PathBuf {
+    ops::unique_sibling_where(base, |p| target_taken(state, p) || job.claims(p))
+}
+
+/// Settles the conflict of `src` with `choice`. `name` is the one typed to
+/// keep both; without it, answering the rest at once, a free name is picked
+/// as the popup would have suggested it.
+fn resolve_conflict(
+    state: &AppState,
+    job: &mut PasteJob,
+    src: PathBuf,
+    choice: ConflictChoice,
+    name: Option<String>,
+) {
+    let Some(file_name) = src.file_name() else {
+        return;
     };
-    match step {
-        Step::Conflict {
-            original,
-            suggested,
-            rename_only,
-            is_dir,
-        } => {
-            window.set_paste_conflict_original(original.into());
-            window.set_paste_conflict_name(suggested.into());
-            window.set_paste_conflict_name_taken(false);
-            window.set_paste_conflict_rename_only(rename_only);
-            window.set_paste_conflict_is_dir(is_dir);
-            window.set_paste_conflict_open(true);
-            window.set_paste_conflict_focus_gen(
-                window.get_paste_conflict_focus_gen().wrapping_add(1),
-            );
+    let target = job.dst_dir.join(file_name);
+    match choice {
+        ConflictChoice::Skip => {}
+        ConflictChoice::KeepBoth => {
+            let target = match name {
+                Some(name) => job.dst_dir.join(name),
+                None => free_target(state, job, &target),
+            };
+            job.resolved.push((src, target, Placement::Free));
         }
-        Step::Execute(job) => {
-            window.set_paste_conflict_open(false);
-            execute_paste(window, state, *job);
+        ConflictChoice::Primary => match conflict_kind(job, &src, &target) {
+            ConflictKind::Folders => job.resolved.push((src, target, Placement::Merge)),
+            ConflictKind::Files | ConflictKind::Mixed => {
+                job.resolved.push((src, target, Placement::Replace));
+            }
+            // Never offered: it would destroy the source or another item of
+            // this paste. Refused rather than honoured.
+            ConflictKind::RenameOnly => {}
+        },
+    }
+}
+
+/// A conflict to put before the user.
+struct Conflict {
+    original: String,
+    suggested: String,
+    kind: ConflictKind,
+    is_dir: bool,
+    position: usize,
+    total: usize,
+    others: usize,
+    no_trash: bool,
+}
+
+/// The next conflict to ask about. An answer given for the rest settles what
+/// it can on the way: keeping both or skipping always, merging or replacing
+/// where the two sides are alike. A file facing a folder, or an item only
+/// another name suits, is still asked.
+fn next_conflict(state: &AppState, job: &mut PasteJob) -> Option<Conflict> {
+    while let Some(src) = job.pending.pop_front() {
+        let name = src
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let target = job.dst_dir.join(&name);
+        let kind = conflict_kind(job, &src, &target);
+        if let Some(choice) = job.apply_to_rest {
+            let settles = match choice {
+                ConflictChoice::Primary => {
+                    matches!(kind, ConflictKind::Files | ConflictKind::Folders)
+                }
+                ConflictChoice::KeepBoth | ConflictChoice::Skip => true,
+            };
+            if settles {
+                resolve_conflict(state, job, src, choice, None);
+                continue;
+            }
+        }
+        let suggested = free_target(state, job, &target)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| name.clone());
+        // Where nothing goes to a trash, a replaced item is deleted for good;
+        // the popup says so. Windows network folders have no recycle bin, and
+        // an item already in a trash cannot go to it again.
+        let no_trash = (cfg!(windows) && favnyr_core::places::is_network_path(&job.dst_dir))
+            || ops::is_in_trash(&target);
+        let is_dir = src.is_dir();
+        job.current = Some(src);
+        return Some(Conflict {
+            original: name,
+            suggested,
+            kind,
+            is_dir,
+            position: job.conflicts.saturating_sub(job.pending.len()),
+            total: job.conflicts,
+            others: job.pending.len(),
+            no_trash,
+        });
+    }
+    None
+}
+
+/// Keeps the space that touches the name of a split wording visible. A text
+/// laid out on its own may be measured without the space at its edge, which
+/// would glue the sentence to the name beside it; a non-breaking space is part
+/// of the glyph run and always takes its width. Languages that write no space
+/// there, Japanese and Chinese among them, are left untouched.
+fn nbsp_towards_name(part: &str, trailing: bool) -> String {
+    if trailing {
+        match part.strip_suffix(' ') {
+            Some(head) => format!("{head}\u{a0}"),
+            None => part.to_string(),
+        }
+    } else {
+        match part.strip_prefix(' ') {
+            Some(tail) => format!("\u{a0}{tail}"),
+            None => part.to_string(),
         }
     }
+}
+
+/// Advances the `PasteJob`: opens the popup for the next conflict, or
+/// executes the operation once every conflict is settled.
+fn advance_paste(window: &MainWindow, state: &AppState) {
+    let conflict = {
+        let mut guard = state.paste_job.borrow_mut();
+        let Some(job) = guard.as_mut() else {
+            return;
+        };
+        next_conflict(state, job)
+    };
+    let Some(conflict) = conflict else {
+        window.set_paste_conflict_open(false);
+        let job = state.paste_job.borrow_mut().take();
+        if let Some(job) = job {
+            execute_paste(window, state, job);
+        }
+        return;
+    };
+    let lang = state.config.borrow().language;
+    let heading = if conflict.kind == ConflictKind::RenameOnly {
+        "paste_conflict_paste_as"
+    } else {
+        "paste_conflict_exists"
+    };
+    // Cut at the placeholder instead of filling it: the name then carries its
+    // own weight in the dialog, and each language keeps the name where its own
+    // wording puts it, with the spaces it needs on either side.
+    let wording = i18n::tr(lang, heading);
+    let (before, after) = wording
+        .split_once("{name}")
+        .unwrap_or((wording.as_str(), ""));
+    window.set_paste_conflict_before(nbsp_towards_name(before, true).into());
+    window.set_paste_conflict_subject(conflict.original.clone().into());
+    window.set_paste_conflict_after(nbsp_towards_name(after, false).into());
+    window.set_paste_conflict_apply_label(
+        match conflict.others {
+            1 => i18n::tr(lang, "paste_conflict_apply_one"),
+            n => i18n::tr(lang, "paste_conflict_apply_many").replace("{n}", &n.to_string()),
+        }
+        .into(),
+    );
+    window.set_paste_conflict_name(conflict.suggested.into());
+    window.set_paste_conflict_name_taken(false);
+    window.set_paste_conflict_kind(conflict.kind.to_ui());
+    window.set_paste_conflict_is_dir(conflict.is_dir);
+    window.set_paste_conflict_position(conflict.position as i32);
+    window.set_paste_conflict_total(conflict.total as i32);
+    window.set_paste_conflict_others(conflict.others as i32);
+    window.set_paste_conflict_no_trash(conflict.no_trash);
+    window.set_paste_conflict_choice(match conflict.kind.default_choice() {
+        ConflictChoice::Primary => 0,
+        ConflictChoice::KeepBoth => 1,
+        ConflictChoice::Skip => 2,
+    });
+    // Most pastes answer every conflict the same way.
+    window.set_paste_conflict_apply_to_rest(true);
+    window.set_paste_conflict_open(true);
+    window.set_paste_conflict_focus_gen(window.get_paste_conflict_focus_gen().wrapping_add(1));
 }
 
 /// Starts a paste operation (`op`) from `sources` to `dst_dir`:
@@ -12565,6 +13507,8 @@ fn begin_paste_with_cleanup(
         pending: std::collections::VecDeque::new(),
         resolved: Vec::new(),
         current: None,
+        conflicts: 0,
+        apply_to_rest: None,
         transient_cleanup,
         manual_insertion,
     };
@@ -12596,9 +13540,10 @@ fn begin_paste_with_cleanup(
         if target_taken(state, &target) || job.claims(&target) {
             job.pending.push_back(src);
         } else {
-            job.resolved.push((src, target, false));
+            job.resolved.push((src, target, Placement::Free));
         }
     }
+    job.conflicts = job.pending.len();
     *state.paste_job.borrow_mut() = Some(job);
     advance_paste(window, state);
 }
@@ -12613,10 +13558,11 @@ fn execute_paste(window: &MainWindow, state: &AppState, mut job: PasteJob) {
     }
     sort_resolved_by_source_order(&mut job.resolved, &job.source_order);
     let lang = state.snapshot_config().language;
-    // Item to highlight once the copy/move finishes: the
-    // 1st target (the order of `resolved` follows the original selection's order).
-    // Sorting often places the newcomer off-screen → `op-finished` will bring it back into view.
-    let pending_focus = job.resolved.first().map(|(_, dst, _)| dst.clone());
+    // Items to select once the copy/move finishes: every target, in the order
+    // of the original selection, so replacing several files answers for all of
+    // them. Sorting often places the newcomers off-screen, and `op-finished`
+    // brings the first one back into view.
+    let pending_focus: Vec<PathBuf> = job.resolved.iter().map(|(_, dst, _)| dst.clone()).collect();
     let cut = matches!(job.op, ClipOp::Cut);
     let work = match job.op {
         ClipOp::Copy => Heavy::Copy(job.resolved),
@@ -12642,7 +13588,7 @@ fn execute_paste(window: &MainWindow, state: &AppState, mut job: PasteJob) {
 }
 
 fn sort_resolved_by_source_order(
-    resolved: &mut [(PathBuf, PathBuf, bool)],
+    resolved: &mut [(PathBuf, PathBuf, Placement)],
     source_order: &[PathBuf],
 ) {
     let ranks: HashMap<PathBuf, usize> = source_order
@@ -12667,11 +13613,10 @@ const OP_ERROR: i32 = 4;
 const OP_CANCELLED: i32 = 5;
 
 /// Work handed to the background thread. For Copy/Move, each item is
-/// `(source, target, overwrite)`: `overwrite = true` → the existing target is
-/// removed before the operation ("Replace" resolution).
+/// `(source, target, placement)`: see `Placement`.
 enum Heavy {
-    Copy(Vec<(PathBuf, PathBuf, bool)>),
-    Move(Vec<(PathBuf, PathBuf, bool)>),
+    Copy(Vec<(PathBuf, PathBuf, Placement)>),
+    Move(Vec<(PathBuf, PathBuf, Placement)>),
     Trash(Vec<PathBuf>),
     PermanentDelete(Vec<PathBuf>),
     #[cfg(windows)]
@@ -12681,12 +13626,28 @@ enum Heavy {
 /// i18n labels captured (owned → Send) for the thread.
 #[derive(Clone)]
 struct OpLabels {
+    /// Wording of the operation under way, with a `{name}` for the item being
+    /// handled. Filled by `running_for` rather than stored ready: a batch
+    /// names each item in turn, so the card says what is moving right now.
     running: String,
     scanning: String,
     done: String,
     cancelled: String,
     errors: String,
     items: String,
+}
+
+impl OpLabels {
+    /// The running title naming `path`. A name that is not valid Unicode is
+    /// shown as the display form, like everywhere else in the interface; the
+    /// path itself is never rebuilt from it.
+    fn running_for(&self, path: &Path) -> String {
+        let name = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy();
+        self.running.replace("{name}", &name)
+    }
 }
 
 struct HeavyRuntime {
@@ -12734,6 +13695,8 @@ fn push_op(
         title: title.into(),
         detail: detail.into(),
         percent: percent.into(),
+        // A running operation has nothing to hand over yet.
+        fix_dir: SharedString::default(),
     };
     let weak = weak.clone();
     let _ = slint::invoke_from_event_loop(move || {
@@ -12744,7 +13707,18 @@ fn push_op(
 }
 
 /// Terminal cards keep their diagnostic independently of the transient notice.
-fn terminal_op_progress(id: i32, state: i32, title: String, detail: String) -> OpProgress {
+///
+/// `fix_dir` is the folder a terminal should open in when the operation stopped
+/// on something the user can settle themselves, and empty otherwise. It is a
+/// required argument rather than a default so every caller states which case it
+/// is in.
+fn terminal_op_progress(
+    id: i32,
+    state: i32,
+    title: String,
+    detail: String,
+    fix_dir: String,
+) -> OpProgress {
     OpProgress {
         id,
         state,
@@ -12757,6 +13731,7 @@ fn terminal_op_progress(id: i32, state: i32, title: String, detail: String) -> O
         } else {
             SharedString::default()
         },
+        fix_dir: fix_dir.into(),
     }
 }
 
@@ -12839,20 +13814,18 @@ fn request_op_refresh(window: &MainWindow) {
     });
 }
 
-/// Selects and scrolls to the item left behind by the last operation to finish,
-/// once the views have been re-listed. Only acts if the ACTIVE view is really
-/// showing its folder: the user may have navigated elsewhere during a long
-/// copy, and the selection of an unrelated folder is never moved.
+/// Selects what the last operation to finish left behind, once the views have
+/// been re-listed. Only acts if the ACTIVE view is really showing the folder
+/// they landed in: the user may have navigated elsewhere during a long copy,
+/// and the selection of an unrelated folder is never moved.
 fn apply_focus_after_refresh(window: &MainWindow, state: &AppState) {
-    let Some(target) = state.focus_after_refresh.borrow_mut().take() else {
-        return;
-    };
-    let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
-        return;
-    };
-    if state.current_path() == dir {
-        focus_entry_by_name(window, state, &name.to_string_lossy());
-    }
+    let targets = std::mem::take(&mut *state.focus_after_refresh.borrow_mut());
+    let current = state.current_path();
+    let here: Vec<PathBuf> = targets
+        .into_iter()
+        .filter(|target| target.parent() == Some(current.as_path()))
+        .collect();
+    focus_entries_by_paths(window, state, &here);
 }
 
 /// Deposits a trash result into the Send queue then wakes its single
@@ -12884,7 +13857,7 @@ fn start_heavy_op(
     state: &AppState,
     work: Heavy,
     lang: Lang,
-    pending_focus: Option<PathBuf>,
+    pending_focus: Vec<PathBuf>,
     transient_cleanup: Option<TransientDropGuard>,
     manual_insertion: Option<ManualOrderInsertion>,
 ) {
@@ -12901,6 +13874,17 @@ fn start_heavy_op(
         Heavy::Trash(_) | Heavy::PermanentDelete(_) => Vec::new(),
         #[cfg(windows)]
         Heavy::NativeMoveCleanup(_) => Vec::new(),
+    };
+    // What the worker reads or removes, held so that a rename leaves it alone.
+    let sources = match &work {
+        Heavy::Copy(items) | Heavy::Move(items) => {
+            items.iter().map(|(src, _, _)| src.clone()).collect()
+        }
+        Heavy::Trash(paths) | Heavy::PermanentDelete(paths) => paths.clone(),
+        #[cfg(windows)]
+        Heavy::NativeMoveCleanup(sources) => {
+            sources.iter().map(|source| source.path.clone()).collect()
+        }
     };
     let thumbnail_invalidations = match &work {
         Heavy::Copy(items) => items.iter().map(|(_, dst, _)| dst.clone()).collect(),
@@ -12920,6 +13904,7 @@ fn start_heavy_op(
         cancel: Some(cancel.clone()),
         pending_focus,
         targets,
+        sources,
         thumbnail_invalidations,
         transient_cleanup,
         manual_insertion,
@@ -12982,6 +13967,10 @@ fn run_heavy(work: Heavy, runtime: HeavyRuntime) {
     let mut had_error = false;
     let mut cancelled = false;
     let mut failure_notice: Option<String> = None;
+    // Folder handed to the terminal button of the error card, set only when a
+    // refused permission is what stopped the operation. Follows the notice
+    // above: the first refusal is the one the user has to act on.
+    let mut fix_dir: Option<PathBuf> = None;
     // First entry the copy had to step over, kept with its failure category. Only
     // the first: a toast cannot list a folder's worth of refusals, and the file
     // that blocked first is the one the user has to act on.
@@ -12994,19 +13983,19 @@ fn run_heavy(work: Heavy, runtime: HeavyRuntime) {
     };
     // Breaks down into (kind, copy/move items, delete paths).
     // kind 2 = trash; kind 3 = explicit deletion; kind 4 = native move cleanup.
-    let (kind, items, delete_paths): (u8, Vec<(PathBuf, PathBuf, bool)>, Vec<PathBuf>) = match work
-    {
-        Heavy::Copy(v) => (0, v, Vec::new()),
-        Heavy::Move(v) => (1, v, Vec::new()),
-        Heavy::Trash(v) => (2, Vec::new(), v),
-        Heavy::PermanentDelete(v) => (3, Vec::new(), v),
-        #[cfg(windows)]
-        Heavy::NativeMoveCleanup(sources) => (
-            4,
-            Vec::new(),
-            sources.into_iter().map(|source| source.path).collect(),
-        ),
-    };
+    let (kind, items, delete_paths): (u8, Vec<(PathBuf, PathBuf, Placement)>, Vec<PathBuf>) =
+        match work {
+            Heavy::Copy(v) => (0, v, Vec::new()),
+            Heavy::Move(v) => (1, v, Vec::new()),
+            Heavy::Trash(v) => (2, Vec::new(), v),
+            Heavy::PermanentDelete(v) => (3, Vec::new(), v),
+            #[cfg(windows)]
+            Heavy::NativeMoveCleanup(sources) => (
+                4,
+                Vec::new(),
+                sources.into_iter().map(|source| source.path).collect(),
+            ),
+        };
 
     if kind >= 2 {
         // Trash, permanent deletion and native move cleanup progress in items.
@@ -13060,16 +14049,21 @@ fn run_heavy(work: Heavy, runtime: HeavyRuntime) {
                 // enumeration, or Restart Manager session on the normal path.
                 // A single toast is enough even for a multi-selection.
                 if failure_notice.is_none() {
+                    // Resolved once: the probe that can turn an unknown Shell
+                    // code into a refusal must not run twice, and the reason
+                    // and the offered folder have to agree.
+                    let reason = delete_failure_kind(p, file_error_kind(&err));
                     failure_notice = Some(if kind == 4 {
                         i18n::file_operation_failed(
                             lang,
                             "native_move_failed",
                             &path_notice_name(p),
-                            &i18n::file_error_reason(lang, file_error_kind(&err)),
+                            &i18n::file_error_reason(lang, reason),
                         )
                     } else {
-                        delete_failure_notice(p, lang, file_error_kind(&err))
+                        delete_failure_notice(p, lang, reason)
                     });
+                    fix_dir = permission_fix_dir(p, reason);
                 }
             }
             done += 1;
@@ -13086,7 +14080,7 @@ fn run_heavy(work: Heavy, runtime: HeavyRuntime) {
                     } else {
                         1.0
                     },
-                    labels.running.clone(),
+                    labels.running_for(p),
                     format!("{done} / {total} {}", labels.items),
                     format!("{pct} %"),
                 );
@@ -13129,11 +14123,30 @@ fn run_heavy(work: Heavy, runtime: HeavyRuntime) {
             }
         }
 
+        // The scan has measured everything; nothing is written when the
+        // destination cannot hold it. Asked once, after a walk that already
+        // visited every source, so the answer costs nothing next to it.
+        let mut refused = false;
+        if !cancelled
+            && let Some(message) = destination_too_small(
+                &favnyr_core::places::drives(),
+                &items,
+                &sizes,
+                kind == 0,
+                lang,
+            )
+        {
+            warn!(detail = %message, "transfer refused before writing");
+            had_error = true;
+            failure_notice = Some(message);
+            refused = true;
+        }
+
         let mut done: u64 = 0;
         let transfer_start = Instant::now();
         let mut transfer = TransferMeter::new();
-        if !cancelled {
-            for (i, (src, target, overwrite)) in items.iter().enumerate() {
+        if !cancelled && !refused {
+            for (i, (src, target, placement)) in items.iter().enumerate() {
                 if is_cancelled() {
                     cancelled = true;
                     break;
@@ -13143,14 +14156,15 @@ fn run_heavy(work: Heavy, runtime: HeavyRuntime) {
                 // fail on an occupied target. Trash (recoverable) with a
                 // fallback to permanent deletion. Both failing → skip
                 // the item (never copy over a target that wasn't removed).
-                if *overwrite && target.exists() {
+                if *placement == Placement::Replace && target.exists() {
                     if let Err(err) = ops::trash(target).or_else(|_| ops::permanent_delete(target))
                     {
                         had_error = true;
                         error!(error = %err, target = %target.display(), "overwrite: remove existing failed");
                         if failure_notice.is_none() {
-                            failure_notice =
-                                Some(delete_failure_notice(target, lang, file_error_kind(&err)));
+                            let reason = delete_failure_kind(target, file_error_kind(&err));
+                            failure_notice = Some(delete_failure_notice(target, lang, reason));
+                            fix_dir = permission_fix_dir(target, reason);
                         }
                         continue;
                     }
@@ -13187,12 +14201,80 @@ fn run_heavy(work: Heavy, runtime: HeavyRuntime) {
                             } else {
                                 0.0
                             },
-                            labels.running.clone(),
+                            labels.running_for(src),
                             detail,
                             format!("{pct} %"),
                         );
                     }
                 };
+                if *placement == Placement::Merge {
+                    // A folder onto the folder of the same name: its content
+                    // is added, a file present on both sides replaced, the old
+                    // one to the trash as for a "Replace".
+                    let moving = kind == 1;
+                    let mut skipped_here = 0_usize;
+                    let merged = ops::merge_tree_progress(
+                        src,
+                        target,
+                        moving,
+                        &mut on_bytes,
+                        &mut |path, err| {
+                            skipped_here += 1;
+                            error!(error = %err, path = %path.display(), "merge: entry skipped");
+                            if first_skipped.is_none() {
+                                first_skipped = Some((path.to_path_buf(), file_error_kind(err)));
+                            }
+                        },
+                        &mut |old| ops::trash(old).or_else(|_| ops::permanent_delete(old)),
+                        &is_cancelled,
+                    );
+                    match merged {
+                        Ok(ops::OpStatus::Cancelled) => cancelled = true,
+                        Ok(ops::OpStatus::Done) => {
+                            record_completed_target(&completed_targets, target);
+                            if skipped_here > 0 {
+                                // A move keeps its source whole then: removing
+                                // it would destroy what could not be merged.
+                                had_error = true;
+                                if moving
+                                    && failure_notice.is_none()
+                                    && let Some((path, error)) = first_skipped.as_ref()
+                                {
+                                    failure_notice = Some(i18n::move_source_kept(
+                                        lang,
+                                        &path_notice_name(src),
+                                        &lock_reason(path, lang, *error),
+                                    ));
+                                }
+                            } else if moving
+                                // What the move copied rather than renamed is
+                                // still in the source, which now goes.
+                                && let Err(err) = ops::permanent_delete(src)
+                            {
+                                had_error = true;
+                                error!(error = %err, src = %src.display(), "merge: delete source failed");
+                                if failure_notice.is_none() {
+                                    failure_notice = Some(move_source_kept_notice(
+                                        src,
+                                        lang,
+                                        file_error_kind(&err),
+                                    ));
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            had_error = true;
+                            error!(error = %err, src = %src.display(), "merge failed");
+                            if first_skipped.is_none() {
+                                first_skipped = Some((src.clone(), file_error_kind(&err)));
+                            }
+                        }
+                    }
+                    if cancelled {
+                        break;
+                    }
+                    continue;
+                }
                 if kind == 1 {
                     // Move: fast rename, otherwise copy+delete.
                     match std::fs::rename(src, target) {
@@ -13351,6 +14433,7 @@ fn run_heavy(work: Heavy, runtime: HeavyRuntime) {
         && let Some((path, error)) = first_skipped.as_ref()
     {
         failure_notice = Some(skipped_entry_notice(path, lang, *error));
+        fix_dir = permission_fix_dir(path, *error);
     }
 
     // Final state.
@@ -13367,6 +14450,18 @@ fn run_heavy(work: Heavy, runtime: HeavyRuntime) {
         OP_ERROR => labels.errors.clone(),
         _ => labels.done.clone(),
     };
+    // The card carries the way out, so it also carries the sentence that names
+    // it. The transient notice keeps the plain reason: it vanishes before
+    // anyone could act on an offer it cannot show.
+    let card_detail = match (&failure_notice, &fix_dir) {
+        (Some(notice), Some(_)) => {
+            format!("{notice} {}", i18n::tr(lang, "op_permission_terminal_hint"))
+        }
+        _ => failure_notice.clone().unwrap_or_default(),
+    };
+    let fix_dir = fix_dir
+        .map(|dir| dir.display().to_string())
+        .unwrap_or_default();
     let weak2 = weak.clone();
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(w) = weak2.upgrade() {
@@ -13375,7 +14470,8 @@ fn run_heavy(work: Heavy, runtime: HeavyRuntime) {
                     op_id,
                     final_state,
                     title,
-                    failure_notice.clone().unwrap_or_default(),
+                    card_detail,
+                    fix_dir,
                 ));
             } else {
                 // Finished below the appearance threshold: make sure no row lingers.
@@ -13423,10 +14519,14 @@ fn listing_denied(r: &Result<(Vec<Entry>, usize), favnyr_core::Error>) -> bool {
 /// proven synchronous path, limiting the behavior change to the only
 /// I/O likely to block for a long time (SMB, mapped drive, UNC).
 fn refresh_listing(window: &MainWindow, state: &AppState, path: &Path) {
-    if state.with_tabs(|book| book.group_page().is_some()) {
+    // A group page or a preview shows no listing; a preview reads its file.
+    if !state.with_tabs(TabBook::shows_listing) {
+        preview::show(window, state, *state.active_panel.borrow());
         update_panels_ui(window, state);
         return;
     }
+    // The panel shows this folder's subfolders too, when it is unfolded there.
+    sidebar_tree::folder_changed(window, state, path);
     if search::refresh(window, state, path) {
         return;
     }
@@ -13451,7 +14551,7 @@ fn request_async_panel_listing(
         .panels
         .borrow()
         .get(panel_idx)
-        .is_some_and(|p| p.tabs.group_page().is_some())
+        .is_some_and(|p| !p.tabs.shows_listing())
     {
         return;
     }
@@ -13464,6 +14564,7 @@ fn request_async_panel_listing(
         show_hidden,
         sort,
         group,
+        sections,
         manual_order,
         ext_on,
         ext_text,
@@ -13501,6 +14602,7 @@ fn request_async_panel_listing(
             tab.show_hidden,
             tab.sort,
             tab.group_mode,
+            effective_sections(tab.group, manual_order),
             manual_order,
             tab.ext_filter_on,
             tab.ext_filter.clone(),
@@ -13552,14 +14654,7 @@ fn request_async_panel_listing(
         }
         let result = match listing {
             Ok((mut entries, hidden)) => {
-                rfs::sort_with_secondary(
-                    &mut entries,
-                    sort.column,
-                    sort.order,
-                    group,
-                    sort.secondary,
-                    mtime_offset(),
-                );
+                sort_entries(&mut entries, sort, group, sections);
                 if !manual_order {
                     apply_name_filter(&mut entries, &name_filter);
                     apply_ext_filter(&mut entries, ext_on, &ext_text);
@@ -13622,7 +14717,6 @@ fn apply_async_listing(window: &MainWindow, state: &AppState, delivery: AsyncLis
         if !async_listing_is_current(panel, delivery.r#gen, &delivery.path) {
             return; // stale response: a more recent navigation has won
         }
-        let zoom = panel.tabs.tabs[active].zoom;
         let group_mode = panel.tabs.tabs[active].group_mode;
         let show_hidden = panel.tabs.tabs[active].show_hidden;
         // Read from the borrow already held: the filters applied below cannot
@@ -13649,7 +14743,12 @@ fn apply_async_listing(window: &MainWindow, state: &AppState, delivery: AsyncLis
                 }
                 let parent_display = delivery.path.display().to_string();
                 let now = now_unix();
-                let mut rows = entries_to_rows(
+                let sections = effective_sections(panel.tabs.tabs[active].group, manual_order);
+                let Listing {
+                    mut rows,
+                    sections: runs,
+                    colored_folders: colored,
+                } = entries_to_rows(
                     &entries,
                     &parent_display,
                     &RowContext {
@@ -13657,10 +14756,10 @@ fn apply_async_listing(window: &MainWindow, state: &AppState, delivery: AsyncLis
                         now_unix: now,
                         big_icon: panel.tabs.tabs[active].preview,
                         grid: panel.tabs.tabs[active].item_arrangement == ItemArrangement::Grid,
-                        zoom,
                         compact_icon_rows,
-                        item_spacing,
-                        group_mode: effective_group_mode(group_mode, manual_order),
+                        colored_folders: effective_group_mode(group_mode, manual_order)
+                            == GroupMode::ColoredFoldersFirst,
+                        sections,
                         annotations: &annotations_now(state),
                         thumb_cache: Some(&state.thumb_cache),
                     },
@@ -13705,7 +14804,18 @@ fn apply_async_listing(window: &MainWindow, state: &AppState, delivery: AsyncLis
                 }
                 count = rows.len();
                 folder_stats::remember_entries(state, panel, &entries);
-                panel.replace_rows(rows);
+                let (anchor, _) = arrange_rows(
+                    panel,
+                    Listing {
+                        rows,
+                        sections: runs,
+                        colored_folders: colored,
+                    },
+                    anchor,
+                    anchor,
+                    compact_icon_rows,
+                    item_spacing,
+                );
                 panel.tabs.tabs[active].selection_anchor = anchor;
                 panel.tabs.tabs[active].cursor = anchor;
                 panel.hidden_count = hidden_count;
@@ -13855,15 +14965,9 @@ fn refresh_listing_sync(window: &MainWindow, state: &AppState, path: &Path) {
     let big_icon = state.with_tabs(|book| book.tabs[book.active].preview);
     let grid =
         state.with_tabs(|book| book.tabs[book.active].item_arrangement == ItemArrangement::Grid);
-    let zoom = state.with_tabs(|book| book.tabs[book.active].zoom);
-    rfs::sort_with_secondary(
-        &mut entries,
-        sort_state.column,
-        sort_state.order,
-        group_mode,
-        sort_state.secondary,
-        mtime_offset(),
-    );
+    let sections =
+        state.with_tabs(|book| effective_sections(book.tabs[book.active].group, manual_order));
+    sort_entries(&mut entries, sort_state, group_mode, sections);
     if manual_order {
         apply_manual_order(state, path, &mut entries, show_hidden);
     }
@@ -13884,7 +14988,11 @@ fn refresh_listing_sync(window: &MainWindow, state: &AppState, path: &Path) {
 
     let parent_display = path.display().to_string();
     let now = now_unix();
-    let mut rows = entries_to_rows(
+    let Listing {
+        mut rows,
+        sections: runs,
+        colored_folders: colored,
+    } = entries_to_rows(
         &entries,
         &parent_display,
         &RowContext {
@@ -13892,10 +15000,10 @@ fn refresh_listing_sync(window: &MainWindow, state: &AppState, path: &Path) {
             now_unix: now,
             big_icon,
             grid,
-            zoom,
             compact_icon_rows: cfg.compact_icon_rows_in_preview,
-            item_spacing: cfg.view_item_spacing,
-            group_mode: effective_group_mode(group_mode, manual_order),
+            colored_folders: effective_group_mode(group_mode, manual_order)
+                == GroupMode::ColoredFoldersFirst,
+            sections,
             annotations: &annotations_now(state),
             thumb_cache: Some(&state.thumb_cache),
         },
@@ -13935,15 +15043,26 @@ fn refresh_listing_sync(window: &MainWindow, state: &AppState, path: &Path) {
 
     state.with_tabs_mut(|book| {
         let a = book.active;
-        let t = &mut book.tabs[a];
-        t.current_path = path.to_path_buf();
-        t.selection_anchor = new_anchor;
-        t.cursor = new_anchor;
+        book.tabs[a].current_path = path.to_path_buf();
     });
     {
         let mut panels = state.panels.borrow_mut();
         folder_stats::remember_entries(state, &mut panels[active_idx], &entries);
-        panels[active_idx].replace_rows(rows);
+        let (new_anchor, _) = arrange_rows(
+            &mut panels[active_idx],
+            Listing {
+                rows,
+                sections: runs,
+                colored_folders: colored,
+            },
+            new_anchor,
+            new_anchor,
+            cfg.compact_icon_rows_in_preview,
+            cfg.view_item_spacing,
+        );
+        let active = panels[active_idx].tabs.active;
+        panels[active_idx].tabs.tabs[active].selection_anchor = new_anchor;
+        panels[active_idx].tabs.tabs[active].cursor = new_anchor;
         panels[active_idx].displayed_path = path.to_path_buf();
         panels[active_idx].hidden_count = hidden_count;
         panels[active_idx].unavailable = false; // listing OK → available again
@@ -14246,7 +15365,10 @@ fn update_panels_ui(window: &MainWindow, state: &AppState) {
             let hidden = if tab.show_hidden { 0 } else { p.hidden_count };
             // Initial listing still in flight (async startup):
             // "…" rather than a misleading "Empty folder".
-            let footer: SharedString = if p.search.is_some() {
+            // A preview has no rows to count: its footer describes the file.
+            let footer: SharedString = if let Some(info) = preview::footer_of(state, p) {
+                info
+            } else if p.search.is_some() {
                 search::footer(p, lang, selected).into()
             } else if p.pending_initial || p.pending_listing {
                 "…".into()
@@ -14271,6 +15393,7 @@ fn update_panels_ui(window: &MainWindow, state: &AppState) {
                 let gaps = COL_GAP * widths.len().saturating_sub(1) as f32;
                 widths.iter().sum::<f32>() + gaps
             };
+            publish_sections(p, lang);
             let view = PanelView {
                 rows: ModelRc::from(p.rows_model.clone()),
                 rendered_rows: p.rendered_rows_model.clone(),
@@ -14331,6 +15454,16 @@ fn update_panels_ui(window: &MainWindow, state: &AppState) {
                 content_width: content_w,
                 show_hidden: tab.show_hidden,
                 group_mode: tab.group_mode.code().into(),
+                sections: ModelRc::from(p.sections_model.clone()),
+                sections_open: p
+                    .sections
+                    .borrow()
+                    .iter()
+                    .filter(|section| !section.collapsed)
+                    .count() as i32,
+                group_by: tab.group.by.map_or("none", GroupBy::code).into(),
+                group_single_open: tab.group.single_open,
+                group_folders_apart: tab.group.folders_apart,
                 manual_order: folder_state.is_manual(&tab.current_path),
                 cursor_row: tab.cursor,
                 scroll_gen: tab.scroll_gen,
@@ -14356,6 +15489,8 @@ fn update_panels_ui(window: &MainWindow, state: &AppState) {
         .iter()
         .map(|p| p.tab_presentation.state(&p.tabs))
         .collect();
+    let previews: Vec<PreviewView> = panels.iter().map(|p| preview::view_of(state, p)).collect();
+    preview::track(window, state, &panels);
     drop(panels);
     let existing_bars = window.get_tab_bars();
     if existing_bars.row_count() == tab_bars.len() {
@@ -14393,6 +15528,18 @@ fn update_panels_ui(window: &MainWindow, state: &AppState) {
     } else {
         window.set_panel_footers(ModelRc::new(VecModel::from(footers)));
     }
+    // Previews in their own PARALLEL model, written only where they changed:
+    // replacing an image must not rewrite the views that show none.
+    let existing_previews = window.get_panel_previews();
+    if existing_previews.row_count() == previews.len() {
+        for (i, view) in previews.into_iter().enumerate() {
+            if existing_previews.row_data(i).as_ref() != Some(&view) {
+                existing_previews.set_row_data(i, view);
+            }
+        }
+    } else {
+        window.set_panel_previews(ModelRc::new(VecModel::from(previews)));
+    }
     // Where each view sits, in its own parallel model for the same reason.
     let boxes: Vec<PanelBox> = rects.iter().map(|r| panel_box(*r)).collect();
     let existing_boxes = window.get_panel_boxes();
@@ -14428,6 +15575,7 @@ fn update_panels_ui(window: &MainWindow, state: &AppState) {
 /// The workspace name comes first so it survives taskbar label
 /// truncation (from the end).
 fn update_window_title(window: &MainWindow, state: &AppState) {
+    workspace_quicklaunch::publish_current(window, state);
     let brand = i18n::tr(state.config.borrow().language, "app_title");
     let current = state.current_workspace.borrow().clone();
     let title = match current.as_deref() {
@@ -14556,8 +15704,47 @@ fn push_shortcuts_ui(window: &MainWindow, state: &AppState) {
     let (groups, has_overrides) = build_shortcut_groups(state);
     window.set_shortcut_groups(ModelRc::new(VecModel::from(groups)));
     window.set_shortcut_has_overrides(has_overrides);
+    // The double-click gestures offer actions of the same catalogue, under
+    // the same translated names.
+    let lang = state.snapshot_config().language;
+    window.set_double_click_action_labels(ModelRc::new(VecModel::from(
+        shortcuts::DOUBLE_CLICK_ACTIONS
+            .iter()
+            .map(|id| SharedString::from(i18n::shortcut_action_name(lang, id)))
+            .collect::<Vec<_>>(),
+    )));
     // Context menus reflect the SAME effective map (dynamic).
     push_menu_shortcuts(window, state);
+}
+
+/// Pushes both double-click gestures: their switch and chosen action to the
+/// settings, and the action id the views run, empty while a switch is off.
+fn push_double_click_ui(window: &MainWindow, config: &favnyr_core::Config) {
+    use shortcuts::{
+        DOUBLE_CLICK_ACTIONS, EMPTY_AREA_DOUBLE_CLICK_DEFAULT, GUTTER_DOUBLE_CLICK_DEFAULT,
+        double_click_index,
+    };
+    let empty = double_click_index(
+        &config.empty_double_click_action,
+        EMPTY_AREA_DOUBLE_CLICK_DEFAULT,
+    );
+    let gutter = double_click_index(
+        &config.gutter_double_click_action,
+        GUTTER_DOUBLE_CLICK_DEFAULT,
+    );
+    let run = |on: bool, index: usize| {
+        if on {
+            SharedString::from(DOUBLE_CLICK_ACTIONS[index])
+        } else {
+            SharedString::new()
+        }
+    };
+    window.set_empty_double_click_enabled(config.empty_double_click);
+    window.set_empty_double_click_index(empty as i32);
+    window.set_empty_double_click_action(run(config.empty_double_click, empty));
+    window.set_gutter_double_click_enabled(config.gutter_double_click);
+    window.set_gutter_double_click_index(gutter as i32);
+    window.set_gutter_double_click_action(run(config.gutter_double_click, gutter));
 }
 
 /// Renders a serialized chord ("Ctrl+Shift+N") into a SHORT label for a context
@@ -14615,13 +15802,23 @@ fn push_menu_shortcuts(window: &MainWindow, state: &AppState) {
     });
     let shortcut_title = i18n::tr(lang, "settings_ws_shortcut_label");
     let shortcut_keys = workspace_slot_shortcuts_label(lang, &km);
-    window.set_ws_shortcut_settings_title(format!("{shortcut_title} ({shortcut_keys})").into());
+    window.set_ws_shortcut_settings_title(shortcut_title.into());
+    window.set_ws_quicklaunch_settings_hint(if shortcut_keys.is_empty() {
+        i18n::tr(lang, "settings_ws_shortcut_hint_no_keys").into()
+    } else {
+        i18n::tr(lang, "settings_ws_shortcut_hint")
+            .replace("{shortcuts}", &shortcut_keys)
+            .into()
+    });
+    workspace_quicklaunch::relabel(window, state);
     window.set_menu_shortcuts(MenuShortcuts {
         open: d("open"),
         terminal: d("terminal"),
         copy: d("copy"),
         cut: d("cut"),
         paste: d("paste"),
+        copy_path: d("copy-path"),
+        copy_name: d("copy-name"),
         rename: d("rename"),
         delete: d("delete"),
         properties: d("properties"),
@@ -14633,24 +15830,37 @@ fn push_menu_shortcuts(window: &MainWindow, state: &AppState) {
         tab_reopen_closed: d("tab-reopen-closed"),
         open_settings: d("open-settings"),
         open_workspaces: d("open-workspaces"),
+        manual_order: d("toggle-manual-order"),
+        preview: d("preview"),
+        workspace_preview: d("workspace-preview"),
     });
+    let nav_keys = window.global::<NavKeys>();
+    nav_keys.set_back(d("nav-back"));
+    nav_keys.set_forward(d("nav-forward"));
+    nav_keys.set_parent(d("nav-parent"));
+    nav_keys.set_refresh(d("refresh"));
+    nav_keys.set_find(d("focus-search"));
+    nav_keys.set_prev_file(d("preview-prev-file"));
+    nav_keys.set_next_file(d("preview-next-file"));
+    nav_keys.set_hidden(d("toggle-hidden"));
+    nav_keys.set_new_tab(d("tab-new"));
+    nav_keys.set_group(d("cycle-group"));
+    nav_keys.set_page_up(i18n::tr(lang, "key_pageup").into());
+    nav_keys.set_page_down(i18n::tr(lang, "key_pagedown").into());
 }
 
 fn workspace_slot_shortcuts_label(lang: Lang, km: &shortcuts::Keymap) -> String {
-    let none = i18n::tr(lang, "ws_slot_none");
-    let display = |slot| {
-        let chord = chord_display(lang, km.chord_of(&format!("load-workspace-{slot}")));
-        if chord.is_empty() {
-            none.clone()
-        } else {
-            chord
-        }
-    };
-    let first = display(1);
-    let second = display(2);
-    i18n::tr(lang, "settings_ws_shortcut_preview")
-        .replace("{first}", &first)
-        .replace("{second}", &second)
+    let keys: Vec<_> = (1..=workspace::MAX_WORKSPACE_SLOT)
+        .map(|slot| chord_display(lang, km.chord_of(&format!("load-workspace-{slot}"))))
+        .filter(|key| !key.is_empty())
+        .collect();
+    match keys.as_slice() {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first, second, ..] => i18n::tr(lang, "settings_ws_shortcut_preview")
+            .replace("{first}", first)
+            .replace("{second}", second),
+    }
 }
 
 /// Applies an override (or removes it if it equals the default) + rebuilds the map.
@@ -14677,6 +15887,9 @@ fn apply_shortcut_override(state: &AppState, action_id: &str, chord: &str) {
 /// remain the same `Rc`s, so no geometry or scroll position
 /// is lost. `selected` is the counter already computed by the operation.
 fn push_active_footer(window: &MainWindow, state: &AppState, selected: i32) {
+    // Every change of the active view's selection comes through here: a
+    // preview following it catches up.
+    preview::selection_changed(window, state);
     let lang = state.config.borrow().language;
     let idx = *state.active_panel.borrow();
     let (total, hidden) = {
@@ -15285,13 +16498,6 @@ fn active_thumbnail_paths(state: &AppState) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Builds a `slint::Image` from a decoded thumbnail (RGBA8).
-fn image_from_thumb(t: &Thumbnail) -> Image {
-    let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(t.width, t.height);
-    buf.make_mut_bytes().copy_from_slice(&t.rgba);
-    Image::from_rgba8(buf)
-}
-
 /// Selects the thumbnail source based on the platform and type. On
 /// **Windows**, audio/video/PDF fallbacks go through native APIs
 /// (`winthumb`): OS providers → standalone (no ffmpeg/poppler) and
@@ -15486,7 +16692,19 @@ fn spawn_thumb_worker(scheduler: Arc<ThumbScheduler>, weak: slint::Weak<MainWind
             let link_target = job.link_target.as_deref();
             #[cfg(not(windows))]
             let link_target = None;
-            let thumb = generate_thumb(&job.path, job.kind, MAX_PX, link_target);
+            // A decoder fed a crafted or truncated file can panic. Without this
+            // guard the panic unwinds out of the loop and the worker is gone for
+            // the rest of the session, so a handful of such files in one folder
+            // would leave the pool empty and stop every preview. Caught here, a
+            // panic costs exactly what an unreadable file already costs: the
+            // entry keeps its type icon, and the queue carries on.
+            let thumb = std::panic::catch_unwind(|| {
+                generate_thumb(&job.path, job.kind, MAX_PX, link_target)
+            })
+            .unwrap_or_else(|_| {
+                warn!(path = %job.path.display(), "Preview generation panicked");
+                None
+            });
             let completion_path = wait_path.clone();
             let posted = slint::invoke_from_event_loop(move || {
                 if let Some(w) = weak_for_ui.upgrade() {
@@ -15507,29 +16725,6 @@ fn spawn_thumb_worker(scheduler: Arc<ThumbScheduler>, weak: slint::Weak<MainWind
             }
         }
     });
-}
-
-/// Candidates include image formats that an optional native provider may handle.
-/// Eligibility does not reserve space until a reader is known or a preview exists.
-fn thumbnail_kind_for_row(kind: i32, ext: &str) -> Option<(FileKind, bool)> {
-    let svg = kind == 6 && ext.eq_ignore_ascii_case("svg");
-    let file_kind = match kind {
-        4 if ext.eq_ignore_ascii_case("mp3") || ext.eq_ignore_ascii_case("flac") => FileKind::Audio,
-        6 => FileKind::Image,
-        7 => FileKind::Video,
-        5 if ext.eq_ignore_ascii_case("pdf") => FileKind::Document,
-        1 if thumbnail::is_model_preview_extension(ext) => FileKind::File,
-        _ => return None,
-    };
-    Some((file_kind, svg))
-}
-
-fn reserves_preview_space(kind: i32, ext: &str) -> bool {
-    match thumbnail_kind_for_row(kind, ext) {
-        Some((FileKind::Image, svg)) => svg || thumbnail::is_image_preview_extension(ext),
-        Some(_) => true,
-        None => false,
-    }
 }
 
 /// Optional providers only enlarge rows after producing actual pixels. Batch
@@ -15586,7 +16781,7 @@ fn relayout_changed_previews(panel: &Panel, config: &Config) {
     }
 }
 
-fn relayout_preview_rows(panel: &Panel, mut rows: Vec<FileRow>, config: &Config) {
+fn relayout_preview_rows(panel: &Panel, rows: Vec<FileRow>, config: &Config) {
     let tab = &panel.tabs.tabs[panel.tabs.active];
     let old_top = panel
         .thumbnail_restore_top
@@ -15594,17 +16789,26 @@ fn relayout_preview_rows(panel: &Panel, mut rows: Vec<FileRow>, config: &Config)
         .unwrap_or(panel.viewport_top.get());
     let height = panel.viewport_height.get();
     let anchor = slice_geometry(&rows).capture_anchor(old_top, height, 0.0, None);
-    layout_rows(&mut rows, tab.zoom, true, config.view_item_spacing);
-    let top = restore_zoom_viewport_top(&rows, anchor, old_top, height);
-    mark_render_window(&mut rows, top, height, None);
-    for row in &mut rows {
+    let listing = panel.listing_with(rows, false);
+    let mut arranged = arrange(
+        listing,
+        tab,
+        tab.zoom,
+        true,
+        config.view_item_spacing,
+        (-1, -1),
+        panel.arranged_grid(),
+    );
+    let top = restore_zoom_viewport_top(&arranged.shown, anchor, old_top, height);
+    mark_render_window(&mut arranged.shown, top, height, None);
+    for row in &mut arranged.shown {
         if !row.rendered {
             row.thumbnail = Image::default();
         }
     }
     panel.thumbnail_restore_top.set(Some(top));
     panel.viewport_top.set(top);
-    panel.replace_rows(rows);
+    panel.install_arranged(arranged);
 }
 
 fn promote_cached_previews(state: &AppState) {
@@ -15666,7 +16870,7 @@ fn request_thumbnails(state: &AppState) {
         } else {
             panel.rendered_first.get()..panel.rendered_end.get().min(model.row_count())
         };
-        let visible = arranged_model_geometry(&**model, panel.item_grid.get()).visible_range(
+        let visible = arranged_model_geometry(&**model, panel.sectioned_grid()).visible_range(
             panel.viewport_top.get(),
             panel.viewport_top.get() + panel.viewport_height.get(),
         );
@@ -15809,11 +17013,11 @@ fn update_panel_render_window(
                 panel.viewport_height.set(height);
             }
             let effective_height = panel.viewport_height.get().max(1.0);
-            let render_range = arranged_model_geometry(&*panel.rows_model, panel.item_grid.get())
+            let render_range = arranged_model_geometry(&*panel.rows_model, panel.sectioned_grid())
                 .render_range(top, effective_height);
             let (new_first, new_end) = (render_range.start, render_range.end);
             let visible = if height > 0.0 {
-                let range = arranged_model_geometry(&*panel.rows_model, panel.item_grid.get())
+                let range = arranged_model_geometry(&*panel.rows_model, panel.sectioned_grid())
                     .visible_range(top, top + height);
                 (range.start, range.end)
             } else {
@@ -16114,33 +17318,6 @@ const MIN_GRID_ZOOM: i32 = 0;
 const MAX_GRID_ZOOM: i32 = 8;
 const GRID_DEFAULT_ZOOM: i32 = 2;
 
-fn grid_image_size(zoom: i32) -> f32 {
-    [48.0, 64.0, 88.0, 112.0, 136.0, 160.0, 192.0, 224.0, 256.0]
-        [zoom.clamp(MIN_GRID_ZOOM, MAX_GRID_ZOOM) as usize]
-}
-
-fn grid_to_ui(grid: GridLayout) -> crate::ItemGrid {
-    crate::ItemGrid {
-        columns: grid.columns as i32,
-        cell_width: grid.cell_width,
-        cell_height: grid.cell_height,
-        gap: grid.gap,
-        left: grid.left,
-        top: grid.top,
-    }
-}
-
-fn grid_from_ui(grid: crate::ItemGrid) -> Option<GridLayout> {
-    (grid.columns > 0 && grid.cell_width > 0.0 && grid.cell_height > 0.0).then_some(GridLayout {
-        columns: grid.columns.max(1) as usize,
-        cell_width: grid.cell_width,
-        cell_height: grid.cell_height,
-        gap: grid.gap.max(0.0),
-        left: grid.left,
-        top: grid.top,
-    })
-}
-
 fn zoom_grid(
     panel: &mut Panel,
     config: &Config,
@@ -16150,17 +17327,19 @@ fn zoom_grid(
     height: f32,
     pointer: (f32, f32),
 ) -> f32 {
-    let tab = &mut panel.tabs.tabs[panel.tabs.active];
-    let old_zoom = tab.grid_zoom.unwrap_or(GRID_DEFAULT_ZOOM);
+    let active = panel.tabs.active;
+    let old_zoom = panel.tabs.tabs[active]
+        .grid_zoom
+        .unwrap_or(GRID_DEFAULT_ZOOM);
     let zoom = (old_zoom + delta).clamp(MIN_GRID_ZOOM, MAX_GRID_ZOOM);
     if zoom == old_zoom {
         return top;
     }
     panel.thumbnail_restore_top.set(None);
-    let Some(old) = panel.item_grid.get() else {
+    let Some(old) = panel.sectioned_grid() else {
         return top;
     };
-    tab.grid_zoom = Some(zoom);
+    panel.tabs.tabs[active].grid_zoom = Some(zoom);
     let count = panel.rows_model.row_count();
     let mut selected = (0..count).filter(|&index| {
         panel
@@ -16183,10 +17362,13 @@ fn zoom_grid(
         grid_image_size(zoom),
         font as f32,
         config.view_item_spacing as f32,
-        old.left,
+        old.layout.left,
     );
-    let top = layout.bands(count).restore_top(anchor, top, height);
     panel.item_grid.set(Some(layout));
+    panel.relayout_sections();
+    let top = panel.sectioned_grid().map_or(top, |grid| {
+        grid.bands(count).restore_top(anchor, top, height)
+    });
     panel.viewport_top.set(top);
     top
 }
@@ -16198,30 +17380,9 @@ const _: () = {
     assert!(THUMB_DEFAULT_ZOOM >= THUMB_ZOOM); // the "Previews" button is indeed in thumbnail mode
     assert!(MAX_ZOOM >= THUMB_DEFAULT_ZOOM);
 };
-/// Historical height of a normal row, kept for single-icon
-/// entries when compact Previews mode is active.
-const COMPACT_ICON_ROW_HEIGHT: f32 = 28.0;
 /// Starting height used before Slint publishes the body's actual size.
 /// A one-viewport margin is rendered on each side, so there's no cold screen.
 const DEFAULT_RENDER_VIEWPORT_HEIGHT: f32 = 900.0;
-
-/// Maps a list zoom level to a content height in logical pixels. `layout_rows`
-/// adds spacing and publishes the same bands for rendering and hit-testing.
-fn zoom_to_height(zoom: i32) -> f32 {
-    match zoom.clamp(MIN_ZOOM, MAX_ZOOM) {
-        0 => 28.0,                                  // list (floor)
-        z => 52.0 + (z - THUMB_ZOOM) as f32 * 24.0, // 1→52, 2→76, … 8→220
-    }
-}
-
-fn effective_row_height(preview_capable: bool, zoom: i32, compact_icon_rows: bool) -> f32 {
-    let zoomed = zoom_to_height(zoom);
-    if zoom >= THUMB_ZOOM && compact_icon_rows && !preview_capable {
-        COMPACT_ICON_ROW_HEIGHT
-    } else {
-        zoomed
-    }
-}
 
 /// Computes the full vertical geometry once. The same values are
 /// then consumed by Slint and by all the Rust hit-tests: no parallel
@@ -16230,12 +17391,91 @@ fn layout_rows(rows: &mut [FileRow], zoom: i32, compact_icon_rows: bool, item_sp
     let item_spacing = item_spacing.clamp(MIN_VIEW_ITEM_SPACING, MAX_VIEW_ITEM_SPACING) as f32;
     let mut y = 0.0_f32;
     for (index, row) in rows.iter_mut().enumerate() {
-        row.model_index = index as i32;
-        row.visual_y = y;
-        row.visual_h =
-            effective_row_height(row.preview_capable, zoom, compact_icon_rows) + item_spacing;
-        row.rendered = false;
-        y += row.visual_h;
+        y = place_row(row, index, y, zoom, compact_icon_rows, item_spacing);
+    }
+}
+
+/// Geometry of one row at `y`; returns the top of the next one.
+fn place_row(
+    row: &mut FileRow,
+    index: usize,
+    y: f32,
+    zoom: i32,
+    compact_icon_rows: bool,
+    item_spacing: f32,
+) -> f32 {
+    row.model_index = index as i32;
+    row.visual_y = y;
+    row.visual_h =
+        effective_row_height(row.preview_capable, zoom, compact_icon_rows) + item_spacing;
+    row.rendered = false;
+    y + row.visual_h
+}
+
+/// Vertical geometry of the rows shown, with a header band before the first
+/// row of each section. Rows arrive ordered by section; a collapsed section
+/// contributes its band alone. Without sections this is `layout_rows`.
+fn layout_sections(
+    rows: &mut [FileRow],
+    sections: &mut [Section],
+    zoom: i32,
+    compact_icon_rows: bool,
+    item_spacing: i32,
+    grid: Option<GridLayout>,
+) {
+    let mut next = 0;
+    for (index, section) in sections.iter_mut().enumerate() {
+        section.first = next;
+        while next < rows.len() && rows[next].section == index as i32 {
+            next += 1;
+        }
+        section.shown = next - section.first;
+    }
+    if sections.is_empty() {
+        layout_rows(rows, zoom, compact_icon_rows, item_spacing);
+        return;
+    }
+    if let Some(layout) = grid {
+        // Cells follow the lattice restarted under each header; only the
+        // sections are placed here, and the rows keep their indices.
+        let shown: Vec<usize> = sections.iter().map(|section| section.shown).collect();
+        let placed = SectionedGrid::lay_out(layout, &shown, SECTION_HEADER_HEIGHT);
+        for (section, span) in sections.iter_mut().zip(&placed.spans) {
+            section.top = span.header_top;
+            section.grid_top = span.top;
+        }
+        layout_rows(rows, zoom, compact_icon_rows, item_spacing);
+        return;
+    }
+    let item_spacing = item_spacing.clamp(MIN_VIEW_ITEM_SPACING, MAX_VIEW_ITEM_SPACING) as f32;
+    let mut y = 0.0_f32;
+    let mut next = 0;
+    for (index, section) in sections.iter_mut().enumerate() {
+        section.top = y;
+        y += SECTION_HEADER_HEIGHT;
+        section.grid_top = y;
+        while next < rows.len() && rows[next].section == index as i32 {
+            y = place_row(
+                &mut rows[next],
+                next,
+                y,
+                zoom,
+                compact_icon_rows,
+                item_spacing,
+            );
+            next += 1;
+        }
+    }
+    while next < rows.len() {
+        y = place_row(
+            &mut rows[next],
+            next,
+            y,
+            zoom,
+            compact_icon_rows,
+            item_spacing,
+        );
+        next += 1;
     }
 }
 
@@ -16256,12 +17496,12 @@ fn model_geometry<M: Model<Data = FileRow>>(
 
 fn arranged_model_geometry<M: Model<Data = FileRow>>(
     model: &M,
-    grid: Option<GridLayout>,
+    grid: Option<SectionedGrid>,
 ) -> ItemBands<impl Fn(usize) -> ItemBand + '_> {
     ItemBands::new(model.row_count(), move |index| {
-        grid.map_or_else(
+        grid.as_ref().map_or_else(
             || item_band(&model.row_data(index).expect("item geometry model is dense")),
-            |layout| layout.rect(index).band(),
+            |grid| grid.rect(index).band(),
         )
     })
 }
@@ -16286,11 +17526,11 @@ fn mark_render_window(
     rows: &mut [FileRow],
     top: f32,
     height: f32,
-    grid: Option<GridLayout>,
+    grid: Option<SectionedGrid>,
 ) -> (usize, usize) {
     let range = grid.map_or_else(
         || slice_geometry(rows).render_range(top, height),
-        |layout| layout.bands(rows.len()).render_range(top, height),
+        |grid| grid.bands(rows.len()).render_range(top, height),
     );
     for row in &mut rows[range.clone()] {
         row.rendered = true;
@@ -16361,7 +17601,7 @@ fn zoom_panel_visuals(
     viewport: ZoomViewport,
 ) -> f32 {
     panel.thumbnail_restore_top.set(None);
-    let mut rows: Vec<FileRow> = (0..panel.rows_model.row_count())
+    let rows: Vec<FileRow> = (0..panel.rows_model.row_count())
         .filter_map(|index| panel.rows_model.row_data(index))
         .collect();
     let anchor = capture_zoom_anchor(&rows, viewport.top, viewport.height, viewport.pointer_y);
@@ -16370,22 +17610,34 @@ fn zoom_panel_visuals(
         .map(|row| (row.visual_y, row.visual_h))
         .collect();
 
+    // Stashed rows change visuals with the others, so they come back right
+    // when their section expands.
+    let mut listing = panel.listing_with(rows, false);
     if crossed_mode {
-        refresh_rows_visuals(&mut rows, preview, compact_icon_rows, false);
+        refresh_rows_visuals(&mut listing.rows, preview, compact_icon_rows, false);
     }
-
-    layout_rows(&mut rows, zoom, compact_icon_rows, item_spacing);
-    let geometry_changed = rows.iter().zip(previous).any(|(row, (y, h))| {
+    let tab = &panel.tabs.tabs[panel.tabs.active];
+    let arranged = arrange(
+        listing,
+        tab,
+        zoom,
+        compact_icon_rows,
+        item_spacing,
+        (-1, -1),
+        panel.arranged_grid(),
+    );
+    let geometry_changed = arranged.shown.iter().zip(previous).any(|(row, (y, h))| {
         (row.visual_y - y).abs() > f32::EPSILON || (row.visual_h - h).abs() > f32::EPSILON
     });
-    let anchored_top = restore_zoom_viewport_top(&rows, anchor, viewport.top, viewport.height);
+    let anchored_top =
+        restore_zoom_viewport_top(&arranged.shown, anchor, viewport.top, viewport.height);
 
-    // `replace_rows` directly pre-marks the virtualized window around the
+    // The installation directly pre-marks the virtualized window around the
     // destination, not around the old, now-stale scroll.
     panel.viewport_top.set(anchored_top);
     panel.viewport_height.set(viewport.height.max(1.0));
     if crossed_mode || geometry_changed {
-        panel.replace_rows(rows);
+        panel.install_arranged(arranged);
     }
     anchored_top
 }
@@ -16417,13 +17669,13 @@ fn refresh_panel_visuals(
     item_spacing: i32,
 ) {
     panel.thumbnail_restore_top.set(None);
-    let mut rows: Vec<FileRow> = (0..panel.rows_model.row_count())
+    let rows: Vec<FileRow> = (0..panel.rows_model.row_count())
         .filter_map(|index| panel.rows_model.row_data(index))
         .collect();
     let grid = panel.tabs.tabs[panel.tabs.active].item_arrangement == ItemArrangement::Grid;
-    refresh_rows_visuals(&mut rows, preview, compact_icon_rows, grid);
-    layout_rows(&mut rows, zoom, compact_icon_rows, item_spacing);
-    panel.replace_rows(rows);
+    let mut listing = panel.listing_with(rows, false);
+    refresh_rows_visuals(&mut listing.rows, preview, compact_icon_rows, grid);
+    relayout_arranged(panel, listing, zoom, compact_icon_rows, item_spacing);
 }
 
 fn refresh_preview_panel_visuals(state: &AppState) {
@@ -16460,9 +17712,13 @@ fn refresh_view_item_spacing(window: &MainWindow, state: &AppState) {
                 continue;
             }
             let zoom = panel.tabs.tabs[panel.tabs.active].zoom;
-            let mut rows: Vec<FileRow> = panel.rows_model.iter().collect();
-            layout_rows(&mut rows, zoom, compact_icon_rows, item_spacing);
-            panel.replace_rows(rows);
+            relayout_arranged(
+                panel,
+                panel.listing(false),
+                zoom,
+                compact_icon_rows,
+                item_spacing,
+            );
         }
     }
     update_panels_ui(window, state);
@@ -16861,6 +18117,393 @@ fn effective_group_mode(group_mode: GroupMode, manual_order: bool) -> GroupMode 
     }
 }
 
+/// Whether a tab's rows subdivide folders by colour: its placement mode says
+/// so, and the manual order overrides it.
+fn colored_folders_of(tab: &Tab, folder_state: &FolderStateStore) -> bool {
+    effective_group_mode(tab.group_mode, folder_state.is_manual(&tab.current_path))
+        == GroupMode::ColoredFoldersFirst
+}
+
+/// Sections apply to an automatically ordered listing, in the list and in the
+/// grid alike. The manual order suspends them as it suspends folder placement.
+fn effective_sections(group: GroupSettings, manual_order: bool) -> Option<GroupSettings> {
+    (!manual_order && group.by.is_some()).then_some(group)
+}
+
+/// Changes the criterion of the active tab of a panel. The entries are needed
+/// again, hence a new listing; the collapse state of the previous criterion
+/// has nothing in common with the new sections.
+fn apply_group_by(window: &MainWindow, state: &AppState, idx: i32, by: Option<GroupBy>) {
+    {
+        let mut panels = state.panels.borrow_mut();
+        let Some(p) = panels.get_mut(idx.max(0) as usize) else {
+            return;
+        };
+        let a = p.tabs.active;
+        let tab = &mut p.tabs.tabs[a];
+        if tab.group.by == by {
+            return;
+        }
+        tab.group.by = by;
+        tab.collapsed_sections = None;
+    }
+    let cur = state.current_path();
+    if !cur.as_os_str().is_empty() {
+        refresh_listing(window, state, &cur);
+    }
+    state.persist_workspace();
+}
+
+/// Collapses `key` when it is open, expands it otherwise. With a single open
+/// section, expanding one folds every other section of `keys`.
+fn fold_section(
+    collapsed: &mut HashSet<SectionKey>,
+    keys: Vec<SectionKey>,
+    key: SectionKey,
+    single_open: bool,
+) {
+    if !collapsed.remove(&key) {
+        collapsed.insert(key);
+    } else if single_open {
+        collapsed.extend(keys.into_iter().filter(|other| *other != key));
+    }
+}
+
+/// Orders a listing the way the view shows it: the sort, then the sectioning
+/// pass when sections are active. Every listing path goes through here, so
+/// the two can never drift apart.
+fn sort_entries(
+    entries: &mut [Entry],
+    sort: SortState,
+    group_mode: GroupMode,
+    sections: Option<GroupSettings>,
+) {
+    let offset = mtime_offset();
+    rfs::sort_with_secondary(
+        entries,
+        sort.column,
+        sort.order,
+        group_mode,
+        sort.secondary,
+        offset,
+    );
+    if let Some(settings) = sections {
+        rfs::group_sections(
+            entries,
+            &settings,
+            sort.column,
+            sort.order,
+            group_mode,
+            now_unix(),
+            offset,
+        );
+    }
+}
+
+/// Height of the band a section header occupies above its first row.
+/// MUST == `section-header-height` in `panel.slint`.
+const SECTION_HEADER_HEIGHT: f32 = 26.0;
+
+/// One section of a listing, kept by the panel between publications.
+#[derive(Debug, Clone, PartialEq)]
+struct Section {
+    key: SectionKey,
+    /// Members in listing order, whether shown or stashed by a collapse.
+    count: usize,
+    /// Index of the section's first shown row, and how many are shown; none
+    /// while collapsed.
+    first: usize,
+    shown: usize,
+    /// Top of the header band, in the content coordinates of `visual_y`.
+    top: f32,
+    /// Top of the section's first cell row in the grid.
+    grid_top: f32,
+    collapsed: bool,
+}
+
+/// The grid spans of a panel's sections, as `SectionedGrid` reads them.
+fn grid_spans(sections: &[Section]) -> Vec<GridSpan> {
+    sections
+        .iter()
+        .map(|section| GridSpan {
+            first: section.first,
+            end: section.first + section.shown,
+            header_top: section.top,
+            top: section.grid_top,
+        })
+        .collect()
+}
+
+/// The same spans from the headers a view holds, for the callbacks that must
+/// not borrow the application state.
+fn spans_from_rows<M: Model<Data = SectionRow>>(model: &M) -> Vec<GridSpan> {
+    model
+        .iter()
+        .map(|section| GridSpan {
+            first: section.first.max(0) as usize,
+            end: section.end.max(0) as usize,
+            header_top: section.top,
+            top: section.grid_top,
+        })
+        .collect()
+}
+
+/// Rows converted from a listing, with the sections they fall into. The
+/// `section` field of each row indexes `sections`, `-1` in a flat listing.
+struct Listing {
+    rows: Vec<FileRow>,
+    sections: Vec<Section>,
+    /// Whether the coloured-folder subdivision applies to these rows.
+    colored_folders: bool,
+}
+
+/// Sections of a listing already ordered by `group_sections`, and the
+/// section of each entry as an index into them.
+fn section_runs(
+    entries: &[Entry],
+    settings: Option<&GroupSettings>,
+    now_unix: i64,
+    offset_secs: i64,
+) -> (Vec<Section>, Vec<i32>) {
+    let Some(settings) = settings else {
+        return (Vec::new(), vec![-1; entries.len()]);
+    };
+    let mut sections: Vec<Section> = Vec::new();
+    let mut tags = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(key) = rfs::section_key(entry, settings, now_unix, offset_secs) else {
+            tags.push(-1);
+            continue;
+        };
+        match sections.last_mut() {
+            Some(last) if last.key == key => last.count += 1,
+            _ => sections.push(Section {
+                key,
+                count: 1,
+                first: 0,
+                shown: 0,
+                top: 0.0,
+                grid_top: 0.0,
+                collapsed: false,
+            }),
+        }
+        tags.push(sections.len() as i32 - 1);
+    }
+    (sections, tags)
+}
+
+/// Rows laid out for display, with the ones a collapse hides set aside.
+struct Arranged {
+    shown: Vec<FileRow>,
+    stashed: Vec<FileRow>,
+    sections: Vec<Section>,
+    cursor: i32,
+    anchor: i32,
+}
+
+/// Rank of the stable subdivision applied to folders once their colours are
+/// known: coloured folders, then plain folders, then files. The sort already
+/// ordered folders and files; preserving the order of equal ranks keeps that
+/// criterion intact inside every block, and the section comes first so the
+/// subdivision never crosses a section.
+fn colored_rank(row: &FileRow) -> u8 {
+    if row.is_dir && row.folder_slot > 0 {
+        0
+    } else if row.is_dir {
+        1
+    } else {
+        2
+    }
+}
+
+fn row_path_at(rows: &[FileRow], index: i32) -> Option<PathBuf> {
+    usize::try_from(index)
+        .ok()
+        .and_then(|i| rows.get(i))
+        .map(row_path)
+}
+
+fn row_path_at_model<M: Model<Data = FileRow>>(model: &M, index: i32) -> Option<PathBuf> {
+    usize::try_from(index)
+        .ok()
+        .and_then(|i| model.row_data(i))
+        .map(|row| row_path(&row))
+}
+
+fn position_in(rows: &[FileRow], path: Option<PathBuf>) -> i32 {
+    path.and_then(|p| rows.iter().position(|row| row_path(row) == p))
+        .map_or(-1, |i| i as i32)
+}
+
+/// Orders, hides and lays out the rows of a listing without touching the
+/// panel. `marks` holds the cursor and the selection anchor as indices into
+/// `listing.rows`; the result carries their positions among the rows shown,
+/// `-1` once hidden or absent.
+fn arrange(
+    listing: Listing,
+    tab: &Tab,
+    zoom: i32,
+    compact_icon_rows: bool,
+    item_spacing: i32,
+    marks: (i32, i32),
+    grid: Option<GridLayout>,
+) -> Arranged {
+    let Listing {
+        mut rows,
+        mut sections,
+        colored_folders,
+    } = listing;
+    let (cursor, anchor) = marks;
+    let cursor_path = row_path_at(&rows, cursor);
+    let anchor_path = row_path_at(&rows, anchor);
+    if colored_folders {
+        rows.sort_by_key(|row| (row.section, colored_rank(row)));
+    }
+    let collapsed = tab.collapsed_sections();
+    for section in &mut sections {
+        section.collapsed = collapsed.is_some_and(|set| set.contains(&section.key));
+    }
+    let (mut shown, mut stashed): (Vec<FileRow>, Vec<FileRow>) =
+        rows.into_iter().partition(|row| {
+            usize::try_from(row.section)
+                .ok()
+                .and_then(|i| sections.get(i))
+                .is_none_or(|section| !section.collapsed)
+        });
+    // A hidden row can neither be seen nor acted upon.
+    for row in &mut stashed {
+        row.selected = false;
+        row.rendered = false;
+    }
+    layout_sections(
+        &mut shown,
+        &mut sections,
+        zoom,
+        compact_icon_rows,
+        item_spacing,
+        grid,
+    );
+    Arranged {
+        cursor: position_in(&shown, cursor_path),
+        anchor: position_in(&shown, anchor_path),
+        shown,
+        stashed,
+        sections,
+    }
+}
+
+/// Arranges a fresh listing into the panel. Returns `cursor` and `anchor`,
+/// given as indices into the listing, as indices into the rows now shown.
+/// The caller writes them back, since the listing paths resolve theirs after
+/// this point.
+fn arrange_rows(
+    panel: &mut Panel,
+    listing: Listing,
+    cursor: i32,
+    anchor: i32,
+    compact_icon_rows: bool,
+    item_spacing: i32,
+) -> (i32, i32) {
+    let tab = &panel.tabs.tabs[panel.tabs.active];
+    let arranged = arrange(
+        listing,
+        tab,
+        tab.zoom,
+        compact_icon_rows,
+        item_spacing,
+        (cursor, anchor),
+        panel.arranged_grid(),
+    );
+    let marks = (arranged.cursor, arranged.anchor);
+    panel.install_arranged(arranged);
+    marks
+}
+
+/// Title of a section, translated or taken from the value it stands for.
+fn section_title(key: &SectionKey, lang: Lang) -> String {
+    const SIZE_KEYS: [&str; 7] = [
+        "size_empty",
+        "size_tiny",
+        "size_small",
+        "size_medium",
+        "size_large",
+        "size_huge",
+        "size_gigantic",
+    ];
+    const DATE_KEYS: [&str; 7] = [
+        "date_today",
+        "date_yesterday",
+        "date_week",
+        "date_month",
+        "date_this_year",
+        "date_last_year",
+        "date_long_ago",
+    ];
+    let bucket = |keys: &[&'static str; 7], index: u8| {
+        keys.get(usize::from(index))
+            .copied()
+            .unwrap_or("section_unknown")
+    };
+    match key {
+        SectionKey::Folders => i18n::tr(lang, "section_folders"),
+        SectionKey::Initial(Initial::Digits) => i18n::tr(lang, "section_digits"),
+        SectionKey::Initial(Initial::Letter(letter)) => letter.to_string(),
+        SectionKey::Initial(Initial::Other) => i18n::tr(lang, "section_other"),
+        SectionKey::Kind(rank) => i18n::tr(lang, kind_title_key(rfs::kind_from_rank(*rank))),
+        SectionKey::Extension(ExtensionKey::Named(ext)) => ext.to_uppercase(),
+        SectionKey::Extension(ExtensionKey::Missing) => i18n::tr(lang, "section_no_extension"),
+        SectionKey::Size(index) => i18n::tr(lang, bucket(&SIZE_KEYS, *index)),
+        SectionKey::Date(index) => i18n::tr(lang, bucket(&DATE_KEYS, *index)),
+        SectionKey::Unknown => i18n::tr(lang, "section_unknown"),
+    }
+}
+
+fn kind_title_key(kind: FileKind) -> &'static str {
+    match kind {
+        FileKind::Folder => "section_folders",
+        FileKind::File => "kind_file",
+        FileKind::Application => "kind_application",
+        FileKind::Archive => "kind_archive",
+        FileKind::Audio => "kind_audio",
+        FileKind::Document => "kind_document",
+        FileKind::Image => "kind_image",
+        FileKind::Video => "kind_video",
+        FileKind::Config => "kind_config",
+    }
+}
+
+/// Header whose band contains `y`, among the sections a view already holds.
+fn section_at_content_y<M: Model<Data = SectionRow>>(model: &M, y: f32) -> i32 {
+    model
+        .iter()
+        .position(|section| y >= section.top && y < section.top + SECTION_HEADER_HEIGHT)
+        .map_or(-1, |index| index as i32)
+}
+
+/// Pushes the panel's sections to Slint, in place and only when they differ.
+fn publish_sections(panel: &Panel, lang: Lang) {
+    let rows: Vec<SectionRow> = panel
+        .sections
+        .borrow()
+        .iter()
+        .enumerate()
+        .map(|(index, section)| SectionRow {
+            index: index as i32,
+            title: section_title(&section.key, lang).into(),
+            count: section.count as i32,
+            top: section.top,
+            collapsed: section.collapsed,
+            first: section.first as i32,
+            end: (section.first + section.shown) as i32,
+            grid_top: section.grid_top,
+        })
+        .collect();
+    let current: Vec<SectionRow> = panel.sections_model.iter().collect();
+    if current != rows {
+        panel.sections_model.set_vec(rows);
+    }
+}
+
 /// Everything turning an `Entry` into a displayable row needs beyond the entry
 /// itself. Bundled because both builders below take the same set, and threading
 /// it as loose parameters had grown past the point where a call site reads.
@@ -16871,10 +18514,12 @@ struct RowContext<'a> {
     now_unix: i64,
     big_icon: bool,
     grid: bool,
-    zoom: i32,
     compact_icon_rows: bool,
-    item_spacing: i32,
-    group_mode: GroupMode,
+    /// Whether folders split into coloured and plain blocks once their
+    /// annotations are known; never under the manual order.
+    colored_folders: bool,
+    /// Sections in force, already reduced by the manual order and the grid.
+    sections: Option<GroupSettings>,
     annotations: &'a favnyr_core::annotations::AnnotationStore,
     thumb_cache: Option<&'a RefCell<ThumbLru>>,
 }
@@ -16895,49 +18540,16 @@ fn entry_to_row(e: &Entry, parent_display: &str, ctx: &RowContext) -> FileRow {
         annotations,
         ..
     } = *ctx;
-    let size = if e.is_dir {
-        "—".to_string()
-    } else {
-        e.size_bytes
-            .map(|b| rfs::format_size(b, i18n::size_units(lang)))
-            .unwrap_or_else(|| "—".to_string())
-    };
-    let modified = e
-        .mtime_unix
-        .map(|m| rfs::format_mtime(m, mtime_offset()))
-        .unwrap_or_else(|| "—".to_string());
-    let created = e
-        .created_unix
-        .map(|value| rfs::format_mtime(value, mtime_offset()))
-        .unwrap_or_else(|| "—".to_string());
-    // "age" column: compact text + warm-to-cold color bucket.
-    let (age, age_bucket) = match e.mtime_unix {
-        Some(m) => (
-            rfs::format_age(m, now_unix, i18n::age_units(lang)),
-            rfs::age_bucket(m, now_unix),
-        ),
-        None => ("—".to_string(), -1),
-    };
-    // Splits name/extension for coloring (files only: a
-    // folder named "x.y" has no "extension" to highlight).
-    // Name DISPLAY (stem + colored extension): `split_name` leaves
-    // dotfiles whole. TYPING (the "ext" column, icon, sort, filter): `ext_of`
-    // treats a dotfile's suffix as an extension (`.gitignore` → gitignore).
-    let (name_base, name_ext) = if e.is_dir {
-        (e.name.clone(), String::new())
-    } else {
-        let (stem, ext) = ops::split_name(&e.name);
-        if ext.is_empty() {
-            (e.name.clone(), String::new())
-        } else {
-            (stem, format!(".{ext}"))
-        }
-    };
-    let ext_raw = if e.is_dir {
-        String::new()
-    } else {
-        ops::ext_of(&e.name)
-    };
+    let crate::row_labels::RowLabels {
+        size,
+        modified,
+        created,
+        age,
+        age_bucket,
+        name_base,
+        name_ext,
+        ext_raw,
+    } = crate::row_labels::row_labels(e, lang, now_unix, mtime_offset());
     #[cfg(windows)]
     let drop_runnable = !e.is_dir && matches!(ext_raw.as_str(), "exe" | "com" | "cmd" | "bat");
     // The executable bit alone gives false positives (FAT/NTFS/exFAT mounts at
@@ -17013,49 +18625,35 @@ fn entry_to_row(e: &Entry, parent_display: &str, ctx: &RowContext) -> FileRow {
         visual_h: COMPACT_ICON_ROW_HEIGHT,
         model_index: 0,
         rendered: false,
+        section: -1,
     }
 }
 
-fn entries_to_rows(entries: &[Entry], parent_display: &str, ctx: &RowContext) -> Vec<FileRow> {
-    let RowContext {
-        zoom,
-        compact_icon_rows,
-        item_spacing,
-        group_mode,
-        ..
-    } = *ctx;
+/// Converts a sorted listing into rows tagged with their section. Colour
+/// subdivision, hiding and layout happen in `arrange`, which needs the panel's
+/// collapse state as well.
+fn entries_to_rows(entries: &[Entry], parent_display: &str, ctx: &RowContext) -> Listing {
     let mut rows: Vec<FileRow> = entries
         .iter()
         .map(|entry| entry_to_row(entry, parent_display, ctx))
         .collect();
-    if group_mode == GroupMode::ColoredFoldersFirst {
-        group_colored_folder_rows(&mut rows);
+    let (sections, tags) =
+        section_runs(entries, ctx.sections.as_ref(), ctx.now_unix, mtime_offset());
+    for (row, tag) in rows.iter_mut().zip(tags) {
+        row.section = tag;
     }
-    layout_rows(&mut rows, zoom, compact_icon_rows, item_spacing);
-    rows
-}
-
-/// Stable subdivision applied after folder colours have been projected onto
-/// rows. The active column sort already ordered the folder and file blocks;
-/// preserving equal-rank order keeps that criterion intact inside all three
-/// resulting blocks.
-fn group_colored_folder_rows(rows: &mut [FileRow]) {
-    rows.sort_by_key(|row| {
-        if row.is_dir && row.folder_slot > 0 {
-            0
-        } else if row.is_dir {
-            1
-        } else {
-            2
-        }
-    });
+    Listing {
+        rows,
+        sections,
+        colored_folders: ctx.colored_folders,
+    }
 }
 
 // ---------- Selection helpers (Slint model manipulation) ----------
 //
 // Convention: all of them return the **number of selected items** after
-// the operation, so the caller can push it directly into
-// `selected-count` without recomputing it.
+// the operation, so the caller can publish it as the view's selection count
+// without recomputing it.
 
 /// Must this row be pushed back to the model?
 ///
@@ -17226,19 +18824,38 @@ fn count_selected<M: slint::Model<Data = FileRow>>(model: &M) -> i32 {
 /// "follow" an entry that was just created. (Reusable for other
 /// "reveal this entry" cases.)
 fn focus_entry_by_name(window: &MainWindow, state: &AppState, name: &str) {
+    focus_entries_by_paths(window, state, &[state.current_path().join(name)]);
+}
+
+/// Selects every listed row among `targets` and brings the first of them into
+/// view. What an operation left behind is shown in full: pasting four items
+/// over four others answers for the four, not for one of them. Targets no row
+/// carries, because they were skipped or failed, are simply not selected.
+fn focus_entries_by_paths(window: &MainWindow, state: &AppState, targets: &[PathBuf]) {
+    if targets.is_empty() {
+        return;
+    }
+    let wanted: HashSet<_> = targets.iter().map(|path| reservation_key(path)).collect();
     let model = state.active_rows_model();
-    let target = state.current_path().join(name);
-    let idx =
-        (0..model.row_count()).find(|&i| model.row_data(i).is_some_and(|r| row_path(&r) == target));
-    let Some(idx) = idx.map(|i| i as i32) else {
+    // Ascending by construction, so membership is a search rather than a
+    // second set, and the first row found is the one to scroll to.
+    let rows: Vec<usize> = (0..model.row_count())
+        .filter(|&i| {
+            model
+                .row_data(i)
+                .is_some_and(|row| wanted.contains(&reservation_key(&row_path(&row))))
+        })
+        .collect();
+    let Some(&first) = rows.first() else {
         return;
     };
-    let (count, _) = selection_set_only(&model, idx);
+    let count = selection_apply_membership(&model, 0, &[], |i| rows.binary_search(&i).is_ok());
+    let first = first as i32;
     state.with_tabs_mut(|b| {
         let a = b.active;
         let t = &mut b.tabs[a];
-        t.cursor = idx;
-        t.selection_anchor = idx;
+        t.cursor = first;
+        t.selection_anchor = first;
         t.scroll_gen += 1; // scroll-into-view on the Slint side
     });
     update_panels_ui(window, state);
@@ -17250,8 +18867,7 @@ fn focus_entry_by_name(window: &MainWindow, state: &AppState, name: &str) {
 fn reveal_created_entry(window: &MainWindow, state: &AppState, parent: &Path, name: &str) {
     let current = || {
         state.with_tabs(|book| {
-            book.group_page().is_none()
-                && ops::paths_equal(&book.tabs[book.active].current_path, parent)
+            book.shows_listing() && ops::paths_equal(&book.tabs[book.active].current_path, parent)
         })
     };
     if current() && name.starts_with('.') {
@@ -17271,7 +18887,7 @@ fn defer_entry_focus(state: &AppState, parent: &Path, name: &str) -> bool {
     let mut panels = state.panels.borrow_mut();
     if let Some(panel) = panels.get_mut(active)
         && panel.pending_listing
-        && panel.tabs.group_page().is_none()
+        && panel.tabs.shows_listing()
         && ops::paths_equal(&panel.tabs.tabs[panel.tabs.active].current_path, parent)
     {
         panel.pending_select = Some(name.to_owned());
@@ -17378,9 +18994,17 @@ fn panel_dir(state: &AppState, panel: usize) -> PathBuf {
     let panels = state.panels.borrow();
     panels
         .get(panel)
-        .filter(|p| p.tabs.group_page().is_none())
+        .filter(|p| p.tabs.shows_listing())
         .map(|p| p.tabs.tabs[p.tabs.active].current_path.clone())
         .unwrap_or_default()
+}
+
+/// Folder shown by tab `tab` of panel `panel`, active or not. A tab names its
+/// folder whatever its view currently shows, a group page or a search
+/// included. `None` if either index is out of bounds.
+fn panel_tab_dir(state: &AppState, panel: usize, tab: usize) -> Option<PathBuf> {
+    let panels = state.panels.borrow();
+    Some(panels.get(panel)?.tabs.tabs.get(tab)?.current_path.clone())
 }
 
 /// Path of the folder at row `row` of panel `panel`, if it is one — for
@@ -17389,7 +19013,7 @@ fn panel_dir(state: &AppState, panel: usize) -> PathBuf {
 fn panel_folder_at_row(state: &AppState, panel: usize, row: usize) -> Option<PathBuf> {
     let panels = state.panels.borrow();
     let p = panels.get(panel)?;
-    if p.tabs.group_page().is_some() {
+    if !p.tabs.shows_listing() {
         return None;
     }
     let r = p.rows_model.row_data(row)?;
@@ -17403,7 +19027,7 @@ fn panel_folder_at_row(state: &AppState, panel: usize, row: usize) -> Option<Pat
 fn panel_path_at_row(state: &AppState, panel: usize, row: usize) -> Option<PathBuf> {
     let panels = state.panels.borrow();
     let p = panels.get(panel)?;
-    if p.tabs.group_page().is_some() {
+    if !p.tabs.shows_listing() {
         return None;
     }
     let r = p.rows_model.row_data(row)?;
@@ -17417,7 +19041,9 @@ fn panel_selected_paths(state: &AppState, panel: usize) -> Vec<PathBuf> {
     let Some(p) = panels.get(panel) else {
         return Vec::new();
     };
-    if p.tabs.group_page().is_some() {
+    // Rows left behind a group page or a preview are not on screen: nothing
+    // is selected there, whatever their flags still say.
+    if !p.tabs.shows_listing() {
         return Vec::new();
     }
     (0..p.rows_model.row_count())
@@ -17456,6 +19082,12 @@ fn begin_cross_view_manual_move(
     if sources.is_empty() || paths_conflict_with_drop_target(&sources, &destination, true) {
         return false;
     }
+    // The destination may not be in manual order yet: the drop then switches
+    // it on, from the order its view shows, when the setting allows.
+    let Some(switched) = ensure_manual_order(state, target_panel) else {
+        return false;
+    };
+    // Read from the rows still on screen, before any refresh reorders them.
     let Some(insertion) = manual_order_insertion_for_panel(state, target_panel, gap)
         .filter(|insertion| ops::paths_equal(&insertion.directory, &destination))
     else {
@@ -17471,10 +19103,15 @@ fn begin_cross_view_manual_move(
     });
     if already_there {
         let changed = apply_manual_order_insertion(state, &insertion, &sources);
-        if changed {
+        if changed || switched {
             window.invoke_refresh_all();
         }
         return changed;
+    }
+    // The views of that folder show its new mode at once, whatever becomes
+    // of the move: a name conflict may still be cancelled.
+    if switched {
+        window.invoke_refresh_all();
     }
 
     begin_paste(
@@ -17506,14 +19143,33 @@ fn move_selected_names(
     (reordered != names).then_some(reordered)
 }
 
+/// Writes the order now on screen into the stored one. Each stored name that
+/// was on screen (`previous`) takes the next name of `next` in place, so the
+/// names a view hides keep their slots. Names not stored yet go to the end.
+/// Returns whether the stored order changed.
+fn project_visible_order(order: &mut Vec<String>, previous: &[String], next: &[String]) -> bool {
+    let visible: HashSet<&str> = previous.iter().map(String::as_str).collect();
+    let before = order.clone();
+    let mut replacement = next.iter();
+    for name in order.iter_mut() {
+        if visible.contains(name.as_str())
+            && let Some(reordered) = replacement.next()
+        {
+            *name = reordered.clone();
+        }
+    }
+    order.extend(replacement.cloned());
+    *order != before
+}
+
 fn manual_reorder_would_be_noop(state: &AppState, panel: usize, gap: usize) -> bool {
+    if reorder_target(state, panel).is_none() {
+        return true;
+    }
     let panels = state.panels.borrow();
     let Some(panel) = panels.get(panel) else {
         return true;
     };
-    if !folder_state_now(state).is_manual(&panel.tabs.tabs[panel.tabs.active].current_path) {
-        return true;
-    }
     let names: Vec<String> = panel
         .rows_model
         .iter()
@@ -17531,6 +19187,8 @@ fn manual_reorder_would_be_noop(state: &AppState, panel: usize, gap: usize) -> b
 /// Reorders the live rows without re-reading the directory, then projects the
 /// same visible order into the persisted list. Names currently hidden keep
 /// their slots and reappear in a stable position when made visible again.
+/// A folder not in manual order yet is switched to it here, when the setting
+/// allows, starting from the order on screen.
 fn perform_manual_reorder(
     window: &MainWindow,
     state: &AppState,
@@ -17544,19 +19202,9 @@ fn perform_manual_reorder(
             config.view_item_spacing,
         )
     };
-    let directory = {
-        let panels = state.panels.borrow();
-        let Some(panel) = panels.get(panel_index) else {
-            return false;
-        };
-        if panel.search.is_some() {
-            return false;
-        }
-        panel.tabs.tabs[panel.tabs.active].current_path.clone()
-    };
-    if !folder_state_now(state).is_manual(&directory) {
+    let Some((directory, manual)) = reorder_target(state, panel_index) else {
         return false;
-    }
+    };
     // Checked before the panels are borrowed for writing, and kept even though
     // the view stops offering the gesture: a stale drop must not rearrange the
     // part of the order the filter happens to show.
@@ -17597,22 +19245,17 @@ fn perform_manual_reorder(
         let zoom = panel.tabs.tabs[active].zoom;
         layout_rows(&mut rows, zoom, compact_icon_rows, item_spacing);
 
-        let visible: HashSet<&str> = previous.iter().map(String::as_str).collect();
-        let mut replacement = next.iter();
         update_folder_state(state, |folder_state| {
+            // Only now that the move is known to change something: a drop
+            // that moves nothing must not switch the folder either.
+            if !manual {
+                info!(dir = %directory.display(), "folder switched to manual order by a reorder");
+                folder_state.enable(&directory, previous.clone());
+            }
             let Some(order) = folder_state.order_mut(&directory) else {
                 return false;
             };
-            let previous_order = order.clone();
-            for name in order.iter_mut() {
-                if visible.contains(name.as_str())
-                    && let Some(reordered) = replacement.next()
-                {
-                    *name = reordered.clone();
-                }
-            }
-            order.extend(replacement.cloned());
-            *order != previous_order
+            project_visible_order(order, &previous, &next)
         });
 
         let tab = &mut panel.tabs.tabs[active];
@@ -17650,8 +19293,17 @@ fn paths_conflict_with_drop_target(
     })
 }
 
-/// Lightweight validation called only when the hovered row changes.
-fn file_drop_target_invalid(state: &AppState, src_panel: i32, target_panel: i32, row: i32) -> bool {
+/// Lightweight validation called only when the hovered row or tab changes.
+fn file_drop_target_invalid(
+    state: &AppState,
+    src_panel: i32,
+    target_panel: i32,
+    row: i32,
+    tab: i32,
+) -> bool {
+    if let (Ok(target), Ok(tab)) = (usize::try_from(target_panel), usize::try_from(tab)) {
+        return file_drop_tab_invalid(state, src_panel, target, tab);
+    }
     if usize::try_from(target_panel)
         .ok()
         .and_then(|i| {
@@ -17659,7 +19311,7 @@ fn file_drop_target_invalid(state: &AppState, src_panel: i32, target_panel: i32,
                 .panels
                 .borrow()
                 .get(i)
-                .map(|p| p.tabs.group_page().is_some())
+                .map(|p| !p.tabs.shows_listing())
         })
         .unwrap_or(false)
     {
@@ -17720,6 +19372,36 @@ fn file_drop_target_invalid(state: &AppState, src_panel: i32, target_panel: i32,
     paths_conflict_with_drop_target(&sources, &target_path, target_is_dir)
 }
 
+/// Would dropping on tab `tab` of `target_panel` do nothing, or recurse?
+fn file_drop_tab_invalid(
+    state: &AppState,
+    src_panel: i32,
+    target_panel: usize,
+    tab: usize,
+) -> bool {
+    let Some(target) = panel_tab_dir(state, target_panel, tab) else {
+        return true;
+    };
+    let Ok(src) = usize::try_from(src_panel) else {
+        return false; // external drag: paths validated on the native drop
+    };
+    folder_drop_is_refused(&panel_selected_paths(state, src), &target)
+}
+
+/// A tab always names a folder, so a drop on it is refused only when every
+/// dragged item already sits in that folder, as when releasing over the
+/// source listing itself, or when the folder is a dragged one or lies inside
+/// one. Pure, no I/O.
+fn folder_drop_is_refused(sources: &[PathBuf], folder: &Path) -> bool {
+    sources.is_empty()
+        || sources.iter().all(|source| {
+            source
+                .parent()
+                .is_some_and(|parent| ops::paths_equal(parent, folder))
+        })
+        || paths_conflict_with_drop_target(sources, folder, true)
+}
+
 /// Marks exact paths, including homonymous results from different folders.
 fn apply_cut_marks<M: Model<Data = FileRow>>(model: &M, paths: &HashSet<PathBuf>) {
     let n = model.row_count();
@@ -17747,63 +19429,6 @@ fn clear_cut_marks<M: Model<Data = FileRow>>(model: &M) {
     }
 }
 
-// ---------- Terminal preference ----------
-
-/// Row of the terminal list in the settings.
-enum TerminalRow {
-    /// Store this program, empty standing for the automatic choice.
-    Choose(String),
-    /// Open the picker instead of storing anything.
-    Browse,
-}
-
-/// The rows the terminal list shows: the automatic choice, the terminals
-/// found on this machine, the one already chosen when it is none of those,
-/// and the row that browses for a program.
-///
-/// Built from the same two inputs when the list opens and when a row is
-/// chosen, so an index means the same thing in both.
-fn terminal_rows(detected: &[String], saved: &str, lang: Lang) -> Vec<(String, TerminalRow)> {
-    let mut rows = vec![(
-        i18n::tr(lang, "terminal_automatic"),
-        TerminalRow::Choose(String::new()),
-    )];
-    rows.extend(
-        detected
-            .iter()
-            .map(|term| (term.clone(), TerminalRow::Choose(term.clone()))),
-    );
-    if !saved.is_empty() && !detected.iter().any(|term| term == saved) {
-        // Chosen by browsing for it, or installed where the list does not
-        // look. Shown by file name alone, the whole path being far longer
-        // than the row.
-        let label = Path::new(saved)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| saved.to_owned());
-        rows.push((label, TerminalRow::Choose(saved.to_owned())));
-    }
-    rows.push((i18n::tr(lang, "terminal_browse"), TerminalRow::Browse));
-    rows
-}
-
-/// Fills the terminal list and selects the row the settings hold.
-fn refresh_terminals(window: &MainWindow, state: &AppState) {
-    let config = state.snapshot_config();
-    let rows = terminal_rows(
-        &actions::detected_terminals(),
-        &config.terminal,
-        config.language,
-    );
-    let selected = rows
-        .iter()
-        .position(|(_, row)| matches!(row, TerminalRow::Choose(p) if *p == config.terminal))
-        .unwrap_or(0) as i32;
-    let labels: Vec<SharedString> = rows.into_iter().map(|(label, _)| label.into()).collect();
-    window.set_terminal_labels(ModelRc::new(VecModel::from(labels)));
-    window.set_terminal_index(selected);
-}
-
 #[cfg(test)]
 mod workspace_theme_tests {
     #[test]
@@ -17815,6 +19440,7 @@ mod workspace_theme_tests {
             tabs: 1,
             saved_at: 0,
             slot: Some(1),
+            pinned: false,
             theme: Some("user:theme01.toml".into()),
         }];
         let none = (None, String::new());
@@ -17893,41 +19519,19 @@ mod workspace_theme_tests {
 }
 
 #[cfg(test)]
-mod terminal_choice_tests {
-    use super::{TerminalRow, terminal_rows};
-    use favnyr_core::i18n::Lang;
+mod about_link_tests {
+    use super::{SLINT_ADDRESS, about_links};
 
     #[test]
-    fn the_list_keeps_the_terminal_held_even_when_it_is_not_detected() {
-        let detected = ["term01".to_string(), "term02".to_string()];
-        let shown = |rows: &[(String, TerminalRow)]| {
-            rows.iter().map(|(l, _)| l.clone()).collect::<Vec<_>>()
-        };
-
-        // Nothing chosen: the automatic row first, what the machine has, then
-        // the way out for everything else.
-        let rows = terminal_rows(&detected, "", Lang::En);
-        assert_eq!(shown(&rows), ["Automatic", "term01", "term02", "Browse…"]);
-        assert!(matches!(&rows[0].1, TerminalRow::Choose(p) if p.is_empty()));
-        assert!(matches!(&rows[3].1, TerminalRow::Browse));
-
-        // One of the detected ones: it is not listed twice.
-        let rows = terminal_rows(&detected, "term02", Lang::En);
-        assert_eq!(shown(&rows), ["Automatic", "term01", "term02", "Browse…"]);
-
-        // Browsed for, so absent from what the machine advertises. It gets a
-        // row of its own, named after the program rather than its whole path,
-        // and that row carries the path the settings hold.
-        let rows = terminal_rows(&detected, "/opt/folder01/term03", Lang::En);
-        assert_eq!(
-            shown(&rows),
-            ["Automatic", "term01", "term02", "term03", "Browse…"]
-        );
-        assert!(matches!(&rows[3].1, TerminalRow::Choose(p) if p == "/opt/folder01/term03"));
-
-        // A machine with no terminal of its own still offers both rows.
-        let rows = terminal_rows(&[], "", Lang::En);
-        assert_eq!(shown(&rows), ["Automatic", "Browse…"]);
+    fn about_links_follow_the_order_of_their_labels() {
+        // A click names a link by its index, so the order is the contract
+        // with the labels of the About page.
+        let [release, issues, toolkit] = about_links();
+        let repository = env!("CARGO_PKG_REPOSITORY").trim_end_matches('/');
+        assert_eq!(release, format!("{repository}/releases/latest"));
+        assert_eq!(issues, format!("{repository}/issues"));
+        assert_eq!(toolkit, SLINT_ADDRESS);
+        assert!(release.starts_with("https://") && issues.starts_with("https://"));
     }
 }
 
@@ -18022,126 +19626,6 @@ fn resolve_restored_path(raw: &str) -> PathBuf {
     } else {
         PathBuf::from(raw)
     }
-}
-
-/// Splits an absolute path into breadcrumb segments. Each `Crumb`
-/// carries a `label` (displayed name) and the cumulative absolute `path` to
-/// navigate to on click. The first segment represents the root.
-///
-/// - Linux: `/usr/lib` → [("/", "/"), ("usr", "/usr"), ("lib", "/usr/lib")].
-/// - Windows: `C:\Users\user` → [("C:\\", "C:\\"), ("Users", "C:\\Users"),
-///   ("user", "C:\\Users\\user")]. The **drive prefix** (`C:`) and the
-///   **root** (`\`) are merged into ONE `C:\` segment — without this we'd get
-///   a "C:" segment (drive-relative, ambiguous) followed by an incorrect "/".
-fn breadcrumbs(path: &Path) -> Vec<Crumb> {
-    use std::path::{Component, Prefix};
-    // UNC server root `\\HOST`: `std::path` recognizes NO prefix there
-    // (it requires `server\share`) → components = RootDir + Normal("HOST"), and the
-    // generic rendering used to give "/ › HOST" — a "/" that makes no sense on
-    // Windows. A single "\\HOST" crumb.
-    #[cfg(windows)]
-    if let Some(server) = rfs::unc_server_root(path) {
-        let nav = format!(r"\\{server}");
-        return vec![Crumb {
-            label: nav.clone().into(),
-            path: nav.into(),
-        }];
-    }
-    let mut out: Vec<Crumb> = Vec::new();
-    let mut acc = PathBuf::new();
-    // Windows: we defer emitting the prefix (`C:`) until the root, to
-    // merge them into "C:\". `pending_prefix` = a prefix seen but not yet
-    // emitted.
-    let mut pending_prefix = false;
-    // Emits the prefix alone (degenerate case: prefix without a root, e.g. "C:foo"
-    // drive-relative — unlikely since we only navigate absolute paths,
-    // but we stay robust).
-    macro_rules! flush_prefix {
-        () => {
-            if pending_prefix {
-                pending_prefix = false;
-                let nav = acc.display().to_string();
-                out.push(Crumb {
-                    label: nav.clone().into(),
-                    path: nav.into(),
-                });
-            }
-        };
-    }
-    // UNC share name (remembered at the prefix): the share-root crumb
-    // then displays as "share" alone — the server crumb already precedes it.
-    let mut unc_share: Option<String> = None;
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => {
-                // UNC path `\\HOST\share\…`: a clickable "\\HOST" crumb
-                // leads to the server root, which enumerates the shares.
-                if let Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) = p.kind() {
-                    let nav = format!(r"\\{}", server.to_string_lossy());
-                    out.push(Crumb {
-                        label: nav.clone().into(),
-                        path: nav.into(),
-                    });
-                    unc_share = Some(share.to_string_lossy().into_owned());
-                }
-                acc.push(p.as_os_str());
-                pending_prefix = true;
-            }
-            Component::RootDir => {
-                acc.push(Component::RootDir.as_os_str());
-                let nav = acc.display().to_string();
-                // UNC → "share" label (server already in the preceding crumb);
-                // with a drive prefix (Windows) → "C:\"; otherwise (Unix) → "/".
-                let label = match unc_share.take() {
-                    Some(share) if !share.is_empty() => share,
-                    _ if pending_prefix => nav.clone(),
-                    _ => "/".to_string(),
-                };
-                pending_prefix = false;
-                out.push(Crumb {
-                    label: label.into(),
-                    path: nav.into(),
-                });
-            }
-            Component::Normal(seg) => {
-                flush_prefix!();
-                acc.push(seg);
-                out.push(Crumb {
-                    label: seg.to_string_lossy().to_string().into(),
-                    path: acc.display().to_string().into(),
-                });
-            }
-            // `.` / `..`: added as-is while staying robust (rare case
-            // after canonicalization).
-            other => {
-                flush_prefix!();
-                let s = other.as_os_str().to_string_lossy().to_string();
-                if !s.is_empty() {
-                    acc.push(&s);
-                    out.push(Crumb {
-                        label: s.clone().into(),
-                        path: acc.display().to_string().into(),
-                    });
-                }
-            }
-        }
-    }
-    // Final flush (degenerate case "C:" without a root) — inline to avoid
-    // reassigning `pending_prefix` one last time (dead assignment).
-    if pending_prefix {
-        let nav = acc.display().to_string();
-        out.push(Crumb {
-            label: nav.clone().into(),
-            path: nav.into(),
-        });
-    }
-    if out.is_empty() {
-        out.push(Crumb {
-            label: "/".into(),
-            path: "/".into(),
-        });
-    }
-    out
 }
 
 /// Uses cached visible geometry to reveal a logical tab index. A negative
@@ -18287,7 +19771,7 @@ fn install_watcher(state: &AppState, window: &MainWindow, path: &Path) {
     });
 }
 
-// ---------- Window size persistence ----------
+// ---------- Window geometry persistence ----------
 
 fn should_persist_window_dimensions(maximized: bool, fullscreen: bool, minimized: bool) -> bool {
     !maximized && !fullscreen && !minimized
@@ -18314,23 +19798,35 @@ fn persisted_logical_window_size(
     )
 }
 
-pub fn persist_window_size(window: &MainWindow, state: &AppState) {
+pub fn persist_window_geometry(window: &MainWindow, state: &AppState) {
+    let cfg = state.snapshot_config();
+    let placement = if cfg.restore_window_position {
+        state.window_placement.capture(window);
+        state.window_placement.snapshot()
+    } else {
+        None
+    };
     let native_window = window.window();
     let persist_dimensions = should_persist_window_dimensions(
         native_window.is_maximized(),
         native_window.is_fullscreen(),
         native_window.is_minimized(),
     );
-    let logical_size = persist_dimensions.then(|| {
-        let size = native_window.size();
-        persisted_logical_window_size(
-            (size.width, size.height),
-            state.ui_base_scale.get(),
-            native_window.scale_factor(),
-        )
-    });
+    let logical_size = placement
+        .as_ref()
+        .map(|snapshot| snapshot.size)
+        .or_else(|| {
+            persist_dimensions.then(|| {
+                let size = native_window.size();
+                persisted_logical_window_size(
+                    (size.width, size.height),
+                    state.ui_base_scale.get(),
+                    native_window.scale_factor(),
+                )
+            })
+        });
 
-    if !persist_dimensions {
+    if logical_size.is_none() {
         debug!(
             maximized = native_window.is_maximized(),
             fullscreen = native_window.is_fullscreen(),
@@ -18343,11 +19839,13 @@ pub fn persist_window_size(window: &MainWindow, state: &AppState) {
     let left_panel = window.get_left_panel();
     let sidebar_width = window.get_sidebar_width().round().max(0.0) as u32;
 
-    let cfg = state.snapshot_config();
     let dimensions_changed = logical_size
         .map(|(w, h)| cfg.window_width != w || cfg.window_height != h)
         .unwrap_or(false);
     if dimensions_changed
+        || placement
+            .as_ref()
+            .is_some_and(|snapshot| cfg.window_position.as_ref() != Some(&snapshot.position))
         || cfg.left_panel != left_panel
         || (sidebar_width > 0 && cfg.sidebar_width != sidebar_width)
     {
@@ -18355,6 +19853,9 @@ pub fn persist_window_size(window: &MainWindow, state: &AppState) {
             if let Some((w, h)) = logical_size {
                 c.window_width = w;
                 c.window_height = h;
+            }
+            if let Some(placement) = placement.as_ref() {
+                c.window_position = Some(placement.position.clone());
             }
             c.left_panel = left_panel;
             if sidebar_width > 0 {
@@ -18376,6 +19877,9 @@ mod tests {
             OP_ERROR,
             "Failure".into(),
             "my_file.bin: access denied".into(),
+            // Non-empty so the whole-row comparison below also covers the
+            // folder a refused permission hands over.
+            "folder01".into(),
         );
         upsert_op_row(&model, failure.clone());
         upsert_op_row(
@@ -18391,7 +19895,7 @@ mod tests {
         assert_eq!(model.row_data(0), Some(failure));
         upsert_op_row(
             &model,
-            terminal_op_progress(2, OP_SUCCESS, "Done".into(), String::new()),
+            terminal_op_progress(2, OP_SUCCESS, "Done".into(), String::new(), String::new()),
         );
         assert_eq!(model.row_count(), 2);
         assert_eq!(model.row_data(1).unwrap().percent, "100 %");
@@ -18506,10 +20010,7 @@ mod tests {
             .map(|slot| (format!("load-workspace-{slot}"), String::new()))
             .collect();
         let empty = shortcuts::Keymap::build(&cleared);
-        assert_eq!(
-            workspace_slot_shortcuts_label(Lang::En, &empty),
-            "No shortcut, No shortcut..."
-        );
+        assert_eq!(workspace_slot_shortcuts_label(Lang::En, &empty), "");
     }
 
     #[test]
@@ -18582,6 +20083,107 @@ mod tests {
         };
         let index = book.open_after_active(PathBuf::from("folder02"), display);
         assert_eq!(book.tabs[index].item_arrangement, ItemArrangement::Grid);
+    }
+
+    /// A transfer is stopped before it writes only when the destination
+    /// certainly cannot hold what has to cross to it.
+    #[test]
+    fn a_transfer_is_refused_only_when_the_destination_cannot_hold_what_crosses() {
+        let volume = |path: &str, free: u64| favnyr_core::places::Place {
+            kind: favnyr_core::places::PlaceKind::Drive,
+            path: PathBuf::from(path),
+            name: String::new(),
+            removable: false,
+            hotplug: false,
+            device: String::new(),
+            total_bytes: free * 2,
+            free_bytes: free,
+        };
+        let volumes = [
+            volume("/", 1_000),
+            volume("/media/folder01", 100),
+            // Measured by nobody, a share among them.
+            volume("/media/folder02", 0),
+        ];
+        let moved =
+            |from: &str, to: &str| vec![(PathBuf::from(from), PathBuf::from(to), Placement::Free)];
+        let refused = |items: &[(PathBuf, PathBuf, Placement)], sizes: &[u64], copying| {
+            destination_too_small(&volumes, items, sizes, copying, Lang::En).is_some()
+        };
+
+        // A copy writes everything it carries, wherever it comes from.
+        let onto_small = moved("/home/folder03/my_file.bin", "/media/folder01/my_file.bin");
+        assert!(refused(&onto_small, &[500], true));
+        assert!(!refused(&onto_small, &[50], true));
+        // Exactly what is left still fits.
+        assert!(!refused(&onto_small, &[100], true));
+
+        // A move inside one volume renames and writes nothing.
+        let inside = moved("/media/folder01/a.bin", "/media/folder01/sub/a.bin");
+        assert!(!refused(&inside, &[500], false));
+        // Crossing from another volume writes, so it is measured.
+        assert!(refused(&onto_small, &[500], false));
+
+        // An unmeasured destination decides nothing.
+        let unmeasured = moved("/home/folder03/my_file.bin", "/media/folder02/my_file.bin");
+        assert!(!refused(&unmeasured, &[u64::MAX / 2], true));
+
+        // Only what crosses counts: the resident item is free to move.
+        let mixed = vec![
+            (
+                PathBuf::from("/media/folder01/a.bin"),
+                PathBuf::from("/media/folder01/sub/a.bin"),
+                Placement::Free,
+            ),
+            (
+                PathBuf::from("/home/folder03/b.bin"),
+                PathBuf::from("/media/folder01/sub/b.bin"),
+                Placement::Free,
+            ),
+        ];
+        assert!(!refused(&mixed, &[500, 40], false));
+        assert!(refused(&mixed, &[500, 140], false));
+        // The same two copied write both.
+        assert!(refused(&mixed, &[500, 40], true));
+    }
+
+    /// Each targeted item names the folder a tab would show: a folder is
+    /// itself, a file is the folder holding it, and a folder named twice is
+    /// opened once.
+    #[test]
+    fn a_new_tab_request_names_every_folder_of_the_selection_once() {
+        let folder = crate::test_support::TestFolder::new();
+        let root = folder.0.clone();
+        let first = root.join("folder01");
+        let second = root.join("folder02");
+        for dir in [&first, &second] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        for file in [root.join("my_file.pdf"), first.join("other_file.pdf")] {
+            std::fs::write(file, b"x").unwrap();
+        }
+        let state = AppState::new_at(Config::default(), root.clone(), 0);
+
+        assert_eq!(
+            new_tab_targets(&state, &[first.clone(), second.clone()]),
+            [first.clone(), second]
+        );
+        assert_eq!(
+            new_tab_targets(
+                &state,
+                &[root.join("my_file.pdf"), first.join("other_file.pdf")]
+            ),
+            [root.clone(), first.clone()]
+        );
+        assert_eq!(
+            new_tab_targets(
+                &state,
+                &[first.clone(), root.join("my_file.pdf"), first.clone()]
+            ),
+            [first, root.clone()]
+        );
+        // Nothing targeted leaves the folder in view as the only answer.
+        assert_eq!(new_tab_targets(&state, &[]), [root]);
     }
 
     #[test]
@@ -18671,7 +20273,7 @@ mod tests {
         let model = panel.rows_model.clone();
         let revision = panel.rows_revision.get();
         let pointer = (180.0, 30.0);
-        let anchor = grid
+        let anchor = SectionedGrid::flat(grid)
             .capture_anchor(300, 600.0, 400.0, pointer, None)
             .unwrap();
         let top = zoom_grid(&mut panel, &config, 1, 600.0, width, 400.0, pointer);
@@ -18868,11 +20470,57 @@ mod tests {
         assert!(!shell_icon_monochrome(&None));
     }
 
+    #[test]
+    fn a_split_heading_keeps_the_space_that_touches_the_name() {
+        // English puts the name at the start of one wording and in the middle
+        // of the other: both edges have to hold their space.
+        assert_eq!(nbsp_towards_name("Paste ", true), "Paste\u{a0}");
+        assert_eq!(
+            nbsp_towards_name(" already exists here", false),
+            "\u{a0}already exists here"
+        );
+        // Nothing to hold: the name opens the sentence, or the language writes
+        // no space beside it.
+        assert_eq!(nbsp_towards_name("", true), "");
+        assert_eq!(
+            nbsp_towards_name("は既にここにあります", false),
+            "は既にここにあります"
+        );
+        // A space that does not touch the name stays an ordinary one.
+        assert_eq!(nbsp_towards_name("Coller sous ", true), "Coller sous\u{a0}");
+    }
+
+    #[test]
+    fn the_running_title_names_the_item_being_handled() {
+        let labels = OpLabels {
+            running: "Copying {name}…".to_string(),
+            scanning: String::new(),
+            done: String::new(),
+            cancelled: String::new(),
+            errors: String::new(),
+            items: String::new(),
+        };
+        assert_eq!(
+            labels.running_for(Path::new("/dir/folder01")),
+            "Copying folder01…"
+        );
+        // A root has no name of its own; the path itself still says something.
+        assert_eq!(labels.running_for(Path::new("/")), "Copying /…");
+        // A wording without the placeholder is left exactly as it is rather
+        // than losing its own text.
+        let plain = OpLabels {
+            running: "Copying…".to_string(),
+            ..labels
+        };
+        assert_eq!(plain.running_for(Path::new("/dir/my_file.pdf")), "Copying…");
+    }
+
     fn op_handle(cancel: Option<Arc<AtomicBool>>) -> OpHandle {
         OpHandle {
             cancel,
-            pending_focus: None,
+            pending_focus: Vec::new(),
             targets: Vec::new(),
+            sources: Vec::new(),
             thumbnail_invalidations: Vec::new(),
             transient_cleanup: None,
             manual_insertion: None,
@@ -18883,8 +20531,9 @@ mod tests {
     fn op_handle_writing(targets: &[&str]) -> OpHandle {
         OpHandle {
             cancel: None,
-            pending_focus: None,
+            pending_focus: Vec::new(),
             targets: targets.iter().map(PathBuf::from).collect(),
+            sources: Vec::new(),
             thumbnail_invalidations: Vec::new(),
             transient_cleanup: None,
             manual_insertion: None,
@@ -18922,12 +20571,14 @@ mod tests {
     }
 
     #[test]
-    fn op_registry_returns_the_focus_target_of_that_operation_only() {
+    fn op_registry_returns_the_focus_targets_of_that_operation_only() {
         let ops = OpRegistry::default();
+        let pasted = ["/tmp/copied.txt", "/tmp/replaced.txt"];
         let with_focus = ops.register(OpHandle {
             cancel: None,
-            pending_focus: Some(PathBuf::from("/tmp/copied.txt")),
+            pending_focus: pasted.iter().map(PathBuf::from).collect(),
             targets: Vec::new(),
+            sources: Vec::new(),
             thumbnail_invalidations: Vec::new(),
             transient_cleanup: None,
             manual_insertion: None,
@@ -18935,10 +20586,15 @@ mod tests {
         });
         let without = ops.register(op_handle(None));
 
-        assert_eq!(ops.finish(without).and_then(|h| h.pending_focus), None);
         assert_eq!(
-            ops.finish(with_focus).and_then(|h| h.pending_focus),
-            Some(PathBuf::from("/tmp/copied.txt"))
+            ops.finish(without).map(|h| h.pending_focus),
+            Some(Vec::new())
+        );
+        // Every target comes back, in the order it was pasted: the first is
+        // scrolled to and all of them are selected.
+        assert_eq!(
+            ops.finish(with_focus).map(|h| h.pending_focus),
+            Some(pasted.iter().map(PathBuf::from).collect::<Vec<_>>())
         );
     }
 
@@ -18969,6 +20625,40 @@ mod tests {
         assert!(!ops.is_reserved(Path::new("/dst/a.txt")));
         // The operation still running keeps its own claim.
         assert!(ops.is_reserved(Path::new("/dst/b.txt")));
+    }
+
+    #[test]
+    fn a_rename_waits_only_for_the_operations_working_where_it_would() {
+        let ops = OpRegistry::default();
+        assert!(!ops.touches(&[PathBuf::from("/folder01/my_file.pdf")]));
+        let moving = ops.register(OpHandle {
+            sources: vec![PathBuf::from("/folder01/folder02")],
+            ..op_handle_writing(&["/folder03/folder02"])
+        });
+        let touches = |path: &str| ops.touches(&[PathBuf::from(path)]);
+        // The item moved, an item inside it, the folder holding it, and the
+        // destination with what lands inside it.
+        assert!(touches("/folder01/folder02"));
+        assert!(touches("/folder01/folder02/my_file.pdf"));
+        assert!(touches("/folder01"));
+        assert!(touches("/folder03/folder02/my_file.pdf"));
+        assert!(touches("/folder03"));
+        // A sibling or another folder is free, even in a long list.
+        assert!(!touches("/folder01/folder04"));
+        assert!(!touches("/folder05/my_file.pdf"));
+        assert!(!ops.touches(&[
+            PathBuf::from("/folder05/my_file.pdf"),
+            PathBuf::from("/folder01/folder02-copy"),
+        ]));
+        assert!(ops.touches(&[
+            PathBuf::from("/folder05/my_file.pdf"),
+            PathBuf::from("/folder01/folder02/my_file.pdf"),
+        ]));
+        // Windows folds case, as it does for reservations.
+        #[cfg(windows)]
+        assert!(touches("/FOLDER01/Folder02"));
+        assert!(ops.finish(moving).is_some());
+        assert!(!touches("/folder01/folder02"));
     }
 
     #[test]
@@ -19020,6 +20710,7 @@ mod tests {
             archive_dialog: false,
             args: vec![],
             default_exts: vec![],
+            default_no_ext: false,
             used_exts: vec![],
             use_count: 0,
             last_used: 0,
@@ -19153,6 +20844,7 @@ mod tests {
                 archive_dialog: false,
                 args: split_args(r.args),
                 default_exts: Vec::new(),
+                default_no_ext: false,
                 used_exts: Vec::new(),
                 use_count: 0,
                 last_used: 0,
@@ -19536,6 +21228,19 @@ mod tests {
         assert!(favorite_target_exists(&folder));
         assert!(favorite_target_exists(&file));
         assert!(!favorite_target_exists(&root.join("missing")));
+        // A network server root is recognised from its text, never probed:
+        // it enters Favorites, is shown as a folder and is navigated.
+        #[cfg(windows)]
+        {
+            let server = PathBuf::from(r"\\server01");
+            assert!(favorite_target_exists(&server));
+            assert!(matches!(
+                fav_action_for(server.clone()),
+                Some(FavAction::Enter(_))
+            ));
+            let node = flat_to_favnode(&row(&server), &annotations);
+            assert!(node.available && node.is_dir);
+        }
 
         // Acting on a favorite follows its target: a directory is navigated,
         // a file is launched, and a vanished target is neither.
@@ -19742,6 +21447,296 @@ mod tests {
         }
         drop(panels);
         assert!(!regroup_colored_folder_panels(&state));
+    }
+
+    fn names(rows: &[FileRow]) -> Vec<&str> {
+        rows.iter().map(|row| row.name.as_str()).collect()
+    }
+
+    /// Five rows over two sections, tagged as a listing hands them over.
+    fn sectioned_listing() -> Listing {
+        let row = |name: &str, section: i32| FileRow {
+            name: name.into(),
+            section,
+            ..FileRow::default()
+        };
+        let section = |key: SectionKey, first: usize, count: usize| Section {
+            key,
+            count,
+            first,
+            shown: count,
+            top: 0.0,
+            grid_top: 0.0,
+            collapsed: false,
+        };
+        Listing {
+            rows: vec![
+                row("alpha.bin", 0),
+                row("bravo.bin", 0),
+                row("charlie.bin", 1),
+                row("delta.bin", 1),
+                row("echo.bin", 1),
+            ],
+            sections: vec![
+                section(SectionKey::Size(0), 0, 2),
+                section(SectionKey::Size(1), 2, 3),
+            ],
+            colored_folders: false,
+        }
+    }
+
+    fn layout_params(state: &AppState) -> (bool, i32) {
+        let config = state.config.borrow();
+        (
+            config.compact_icon_rows_in_preview,
+            config.view_item_spacing,
+        )
+    }
+
+    #[test]
+    fn section_runs_follow_the_sorted_entries_and_count_their_members() {
+        let entry = |name: &str, size: u64| Entry {
+            name: name.into(),
+            path: PathBuf::from(name),
+            size_bytes: Some(size),
+            mtime_unix: None,
+            created_unix: None,
+            is_dir: false,
+            kind: FileKind::File,
+            hidden: false,
+            is_symlink: false,
+            content_remote: false,
+            is_share: false,
+            executable: false,
+        };
+        let entries = [entry("a.bin", 0), entry("b.bin", 0), entry("c.bin", 10)];
+        let settings = GroupSettings {
+            by: Some(GroupBy::Size),
+            ..Default::default()
+        };
+        let (sections, tags) = section_runs(&entries, Some(&settings), 0, 0);
+        assert_eq!(tags, [0, 0, 1]);
+        assert_eq!(sections.iter().map(|s| s.count).collect::<Vec<_>>(), [2, 1]);
+        assert_eq!(sections[0].key, SectionKey::Size(0));
+        assert_eq!(sections[1].key, SectionKey::Size(1));
+        let (flat, tags) = section_runs(&entries, None, 0, 0);
+        assert!(flat.is_empty());
+        assert_eq!(tags, [-1, -1, -1]);
+    }
+
+    #[test]
+    fn arranging_a_collapsed_section_stashes_its_rows_and_lays_out_header_bands() {
+        let state = AppState::new_at(Config::default(), PathBuf::from("root"), 0);
+        let (compact, spacing) = layout_params(&state);
+        let mut panels = state.panels.borrow_mut();
+        let panel = &mut panels[0];
+        let mut listing = sectioned_listing();
+        listing.rows[0].selected = true;
+        listing.rows[2].selected = true;
+        let key = listing.sections[1].key.clone();
+        panel.tabs.tabs[0].collapsed_sections_mut().insert(key);
+        // Cursor on a row about to be hidden, anchor on one that stays.
+        let (cursor, anchor) = arrange_rows(panel, listing, 2, 0, compact, spacing);
+        assert_eq!((cursor, anchor), (-1, 0));
+        let shown: Vec<FileRow> = panel.rows_model.iter().collect();
+        assert_eq!(names(&shown), ["alpha.bin", "bravo.bin"]);
+        assert!(shown[0].selected);
+        let stashed = panel.stashed_rows.borrow();
+        assert_eq!(names(&stashed), ["charlie.bin", "delta.bin", "echo.bin"]);
+        assert!(
+            stashed.iter().all(|row| !row.selected),
+            "a hidden row can neither be seen nor acted upon"
+        );
+        let sections = panel.sections.borrow();
+        assert!(!sections[0].collapsed && sections[1].collapsed);
+        assert_eq!(
+            sections[1].count, 3,
+            "a collapsed section keeps its full count"
+        );
+        // Header bands: one before the first row, one where the hidden
+        // section would start, and nothing laid out after it.
+        assert_eq!(sections[0].top, 0.0);
+        assert_eq!(shown[0].visual_y, SECTION_HEADER_HEIGHT);
+        assert_eq!(sections[1].top, shown[1].visual_y + shown[1].visual_h);
+        for (index, row) in shown.iter().enumerate() {
+            assert_eq!(row.model_index, index as i32);
+        }
+        // The bands are blank to the row hit-test, so a click there reaches
+        // the header and never a row.
+        let model = &*panel.rows_model;
+        assert_eq!(row_index_at_content_y(model, sections[0].top + 5.0), -1);
+        assert_eq!(row_index_at_content_y(model, shown[0].visual_y + 1.0), 0);
+        assert_eq!(row_index_at_content_y(model, sections[1].top + 5.0), -1);
+        // The header hit-test, on the rows Slint publishes.
+        publish_sections(panel, Lang::En);
+        assert_eq!(section_at_content_y(&*panel.sections_model, 5.0), 0);
+        assert_eq!(
+            section_at_content_y(&*panel.sections_model, sections[1].top + 25.0),
+            1
+        );
+        assert_eq!(
+            section_at_content_y(&*panel.sections_model, shown[0].visual_y + 1.0),
+            -1
+        );
+        let published: Vec<SectionRow> = panel.sections_model.iter().collect();
+        assert_eq!(published[0].title, "Empty (0 KB)");
+        assert_eq!(published[1].title, "Tiny (0 - 16 KB)");
+        assert_eq!(published[1].count, 3);
+        assert!(published[1].collapsed);
+    }
+
+    #[test]
+    fn expanding_restores_stashed_rows_in_order_and_an_unchanged_fold_is_not_republished() {
+        let state = AppState::new_at(Config::default(), PathBuf::from("root"), 0);
+        let (compact, spacing) = layout_params(&state);
+        let mut panels = state.panels.borrow_mut();
+        let panel = &mut panels[0];
+        let listing = sectioned_listing();
+        let key = listing.sections[1].key.clone();
+        panel.tabs.tabs[0]
+            .collapsed_sections_mut()
+            .insert(key.clone());
+        arrange_rows(panel, listing, -1, -1, compact, spacing);
+        assert_eq!(panel.rows_model.row_count(), 2);
+
+        let revision = panel.rows_revision.get();
+        let same = panel.listing(false);
+        assert!(!replace_reordered_rows(panel, same, compact, spacing));
+        assert_eq!(panel.rows_revision.get(), revision);
+
+        panel.tabs.tabs[0].collapsed_sections_mut().remove(&key);
+        let expanded = panel.listing(false);
+        assert!(replace_reordered_rows(panel, expanded, compact, spacing));
+        let shown: Vec<FileRow> = panel.rows_model.iter().collect();
+        assert_eq!(
+            names(&shown),
+            [
+                "alpha.bin",
+                "bravo.bin",
+                "charlie.bin",
+                "delta.bin",
+                "echo.bin"
+            ]
+        );
+        assert!(panel.stashed_rows.borrow().is_empty());
+        for (index, row) in shown.iter().enumerate() {
+            assert_eq!(row.model_index, index as i32);
+        }
+        let sections = panel.sections.borrow();
+        assert_eq!(shown[2].visual_y, sections[1].top + SECTION_HEADER_HEIGHT);
+        assert!(sections.iter().all(|section| !section.collapsed));
+    }
+
+    #[test]
+    fn leaving_the_grid_lays_sections_out_as_a_list_before_the_view_reports() {
+        let state = AppState::new_at(Config::default(), PathBuf::from("root"), 0);
+        let (compact, spacing) = layout_params(&state);
+        let mut panels = state.panels.borrow_mut();
+        let panel = &mut panels[0];
+        panel.tabs.tabs[0].item_arrangement = ItemArrangement::Grid;
+        panel
+            .item_grid
+            .set(Some(GridLayout::fit(480.0, 80.0, 13.0, 0.0, 8.0)));
+        arrange_rows(panel, sectioned_listing(), -1, -1, compact, spacing);
+        // The switch to the list relays the rows while the lattice Slint
+        // published last is still held by the panel.
+        panel.tabs.tabs[0].item_arrangement = ItemArrangement::List;
+        assert!(panel.item_grid.get().is_some());
+        refresh_panel_visuals(panel, false, LIST_DEFAULT_ZOOM, compact, spacing);
+        let shown: Vec<FileRow> = panel.rows_model.iter().collect();
+        let sections = panel.sections.borrow();
+        assert_eq!(sections[0].top, 0.0);
+        assert_eq!(shown[0].visual_y, SECTION_HEADER_HEIGHT);
+        assert_eq!(sections[1].top, shown[1].visual_y + shown[1].visual_h);
+        assert_eq!(shown[2].visual_y, sections[1].top + SECTION_HEADER_HEIGHT);
+    }
+
+    #[test]
+    fn a_plain_replacement_drops_sections_and_stash_and_folds_belong_to_one_folder() {
+        let state = AppState::new_at(Config::default(), PathBuf::from("root"), 0);
+        let (compact, spacing) = layout_params(&state);
+        let mut panels = state.panels.borrow_mut();
+        let panel = &mut panels[0];
+        let listing = sectioned_listing();
+        let key = listing.sections[0].key.clone();
+        panel.tabs.tabs[0]
+            .collapsed_sections_mut()
+            .insert(key.clone());
+        arrange_rows(panel, listing, -1, -1, compact, spacing);
+        assert_eq!(panel.stashed_rows.borrow().len(), 2);
+        panel.replace_rows(Vec::new());
+        assert!(panel.sections.borrow().is_empty());
+        assert!(panel.stashed_rows.borrow().is_empty());
+        // Another folder starts with every section open; coming back does not
+        // bring the old fold along.
+        let tab = &mut panel.tabs.tabs[0];
+        assert!(
+            tab.collapsed_sections()
+                .is_some_and(|set| set.contains(&key))
+        );
+        tab.current_path = PathBuf::from("folder02");
+        assert!(tab.collapsed_sections().is_none());
+        assert!(tab.collapsed_sections_mut().is_empty());
+    }
+
+    #[test]
+    fn a_single_open_section_folds_the_others_when_one_expands() {
+        let keys = || {
+            vec![
+                SectionKey::Size(0),
+                SectionKey::Size(1),
+                SectionKey::Size(2),
+            ]
+        };
+        let mut collapsed = HashSet::new();
+        fold_section(&mut collapsed, keys(), SectionKey::Size(0), true);
+        assert_eq!(collapsed, HashSet::from([SectionKey::Size(0)]));
+        // Expanding the folded section leaves it the only open one.
+        fold_section(&mut collapsed, keys(), SectionKey::Size(0), true);
+        assert_eq!(
+            collapsed,
+            HashSet::from([SectionKey::Size(1), SectionKey::Size(2)])
+        );
+        // Then opening another one folds the first again.
+        fold_section(&mut collapsed, keys(), SectionKey::Size(1), true);
+        assert_eq!(
+            collapsed,
+            HashSet::from([SectionKey::Size(0), SectionKey::Size(2)])
+        );
+        // Without the option, a toggle touches its own section only.
+        let mut free = HashSet::from([SectionKey::Size(0)]);
+        fold_section(&mut free, keys(), SectionKey::Size(0), false);
+        assert!(free.is_empty());
+        fold_section(&mut free, keys(), SectionKey::Size(2), false);
+        assert_eq!(free, HashSet::from([SectionKey::Size(2)]));
+    }
+
+    #[test]
+    fn section_titles_name_their_value_or_their_translation() {
+        assert_eq!(
+            section_title(&SectionKey::Initial(Initial::Letter('A')), Lang::En),
+            "A"
+        );
+        assert_eq!(
+            section_title(
+                &SectionKey::Extension(ExtensionKey::Named("png".into())),
+                Lang::En
+            ),
+            "PNG"
+        );
+        assert_eq!(
+            section_title(&SectionKey::Extension(ExtensionKey::Missing), Lang::En),
+            "No extension"
+        );
+        assert_eq!(section_title(&SectionKey::Folders, Lang::En), "Folders");
+        assert_eq!(
+            section_title(&SectionKey::Kind(rfs::kind_rank(FileKind::Image)), Lang::En),
+            "Images"
+        );
+        assert_eq!(section_title(&SectionKey::Date(0), Lang::En), "Today");
+        assert_eq!(section_title(&SectionKey::Unknown, Lang::En), "Unknown");
+        // A tranche index beyond the table cannot name a missing key.
+        assert_eq!(section_title(&SectionKey::Size(99), Lang::En), "Unknown");
     }
 
     #[test]
@@ -20244,6 +22239,13 @@ mod tests {
             persisted_logical_window_size((1650, 1050), 1.5, 1.65),
             (1100, 700)
         );
+    }
+
+    #[test]
+    fn ui_zoom_is_recomputed_from_each_native_scale() {
+        assert_eq!(effective_ui_scale(1.0, 1.25), 1.25);
+        assert_eq!(effective_ui_scale(1.5, 1.25), 1.875);
+        assert_eq!(effective_ui_scale(4.0, 1.5), 4.0);
     }
 
     #[test]
@@ -20887,6 +22889,7 @@ mod tests {
             archive_dialog: false,
             args: vec!["--wait".into(), "{file}".into()],
             default_exts: vec!["rs".into()],
+            default_no_ext: false,
             used_exts: vec!["txt".into()],
             use_count: 0,
             last_used: 0,
@@ -20973,9 +22976,11 @@ mod tests {
             resolved: vec![(
                 PathBuf::from("/src/a.txt"),
                 PathBuf::from("/dst/Merged.txt"),
-                false,
+                Placement::Free,
             )],
             current: None,
+            conflicts: 0,
+            apply_to_rest: None,
             transient_cleanup: None,
             manual_insertion: None,
         };
@@ -20993,6 +22998,66 @@ mod tests {
         );
     }
 
+    /// What faces what decides the answers offered: folders merge, files
+    /// are replaced, a file facing a folder is only ever asked, and a copy
+    /// into its own folder, or into a folder holding it, can only be renamed.
+    #[test]
+    fn a_paste_conflict_offers_what_the_two_sides_allow() {
+        let folder = crate::test_support::TestFolder::new();
+        let root = folder.0.clone();
+        let source = root.join("source");
+        let target = root.join("target");
+        for dir in [
+            source.join("folder01"),
+            source.join("folder02"),
+            target.join("folder01"),
+            target.join("file02"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for file in [
+            source.join("file01"),
+            source.join("file02"),
+            target.join("file01"),
+        ] {
+            std::fs::write(file, b"x").unwrap();
+        }
+        std::fs::write(target.join("folder02"), b"x").unwrap();
+        let job = PasteJob {
+            op: ClipOp::Copy,
+            dst_dir: target.clone(),
+            source_order: Vec::new(),
+            pending: std::collections::VecDeque::new(),
+            resolved: Vec::new(),
+            current: None,
+            conflicts: 0,
+            apply_to_rest: None,
+            transient_cleanup: None,
+            manual_insertion: None,
+        };
+        let kind = |src: &Path| conflict_kind(&job, src, &target.join(src.file_name().unwrap()));
+        assert_eq!(kind(&source.join("folder01")), ConflictKind::Folders);
+        assert_eq!(kind(&source.join("file01")), ConflictKind::Files);
+        assert_eq!(kind(&source.join("file02")), ConflictKind::Mixed);
+        assert_eq!(kind(&source.join("folder02")), ConflictKind::Mixed);
+        assert_eq!(kind(&target.join("file01")), ConflictKind::RenameOnly);
+        // The pasted folder lives in the one it would merge into.
+        let inner = target.join("folder01").join("folder01");
+        std::fs::create_dir(&inner).unwrap();
+        assert_eq!(
+            conflict_kind(&job, &inner, &target.join("folder01")),
+            ConflictKind::RenameOnly
+        );
+        assert_eq!(
+            ConflictKind::Folders.default_choice(),
+            ConflictChoice::Primary
+        );
+        assert_eq!(
+            ConflictKind::Mixed.default_choice(),
+            ConflictChoice::KeepBoth
+        );
+    }
+
     #[test]
     fn resolved_conflicts_return_to_the_original_selection_order() {
         let source_order = vec![
@@ -21004,17 +23069,17 @@ mod tests {
             (
                 source_order[1].clone(),
                 PathBuf::from("target").join("second.txt"),
-                false,
+                Placement::Free,
             ),
             (
                 source_order[2].clone(),
                 PathBuf::from("target").join("third.txt"),
-                false,
+                Placement::Free,
             ),
             (
                 source_order[0].clone(),
                 PathBuf::from("target").join("renamed_first.txt"),
-                false,
+                Placement::Free,
             ),
         ];
 
@@ -21029,6 +23094,114 @@ mod tests {
                 .map(PathBuf::as_path)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn a_reorder_switching_a_folder_to_manual_order_keeps_what_was_on_screen() {
+        let shown: Vec<String> = ["folder01", "File03.txt", "File01.txt", "File02.txt"]
+            .map(String::from)
+            .to_vec();
+        // A folder leaving its sort starts from the order its view shows,
+        // then takes the move: the first file dropped after the last one.
+        let selected = HashSet::from(["File03.txt".to_string()]);
+        let next = move_selected_names(&shown, &selected, 4).unwrap();
+        let mut store = FolderStateStore::default();
+        let directory = PathBuf::from("root").join("folder05");
+        assert!(store.enable(&directory, shown.clone()));
+        assert!(project_visible_order(
+            store.order_mut(&directory).unwrap(),
+            &shown,
+            &next
+        ));
+        assert_eq!(
+            store.order(&directory).unwrap(),
+            ["folder01", "File01.txt", "File02.txt", "File03.txt"]
+        );
+        // A later listing adds what the view was hiding after everything
+        // else, and leaves the given order alone.
+        let mut listing = next.clone();
+        listing.push(".hidden01".to_string());
+        store.reconcile(&directory, &listing);
+        assert_eq!(
+            store.order(&directory).unwrap(),
+            [
+                "folder01",
+                "File01.txt",
+                "File02.txt",
+                "File03.txt",
+                ".hidden01"
+            ]
+        );
+        // A hidden name already stored keeps its slot through a later move.
+        let visible: Vec<String> = next.clone();
+        let moved = move_selected_names(
+            &visible,
+            &HashSet::from(["folder01".to_string()]),
+            visible.len(),
+        )
+        .unwrap();
+        let order = store.order_mut(&directory).unwrap();
+        order.insert(1, ".hidden02".to_string());
+        assert!(project_visible_order(order, &visible, &moved));
+        assert_eq!(order[1], ".hidden02");
+        assert_eq!(order[0], "File01.txt");
+    }
+
+    #[test]
+    fn a_text_preview_is_one_short_line() {
+        assert_eq!(
+            text_preview("line01\r\n\n  line02\tend"),
+            "line01 line02 end"
+        );
+        let long = "word ".repeat(200);
+        let preview = text_preview(&long);
+        assert_eq!(preview.chars().count(), 121);
+        assert!(preview.ends_with('…'));
+        // Past what is read, only blanks hide nothing; a word does.
+        let padded = format!("word01{}", " ".repeat(1000));
+        assert_eq!(text_preview(&padded), "word01");
+        assert_eq!(text_preview(&format!("{padded}word02")), "word01…");
+    }
+
+    #[test]
+    fn a_proposed_name_avoids_collisions_without_repeated_failed_queries() {
+        let occupied = ["File01.bin", "File01 (2).bin"];
+        assert_eq!(
+            proposed_name("File01", ".bin", |name| Some(!occupied.contains(&name))),
+            "File01 (3).bin"
+        );
+        let mut queries = 0;
+        assert_eq!(
+            proposed_name("File01", ".bin", |_| {
+                queries += 1;
+                None
+            }),
+            "File01.bin"
+        );
+        assert_eq!(queries, 1);
+    }
+
+    #[test]
+    fn a_tab_refuses_only_a_drop_that_changes_nothing_or_recurses() {
+        let folder01 = PathBuf::from("root").join("folder01");
+        let folder02 = PathBuf::from("root").join("folder02");
+        let selection = vec![folder01.join("my_file.pdf"), folder01.join("folder03")];
+        // Everything already sits there: releasing would be a no-op.
+        assert!(folder_drop_is_refused(&selection, &folder01));
+        // Another folder takes it, even one holding part of the selection.
+        assert!(!folder_drop_is_refused(&selection, &folder02));
+        let mixed = vec![folder01.join("my_file.pdf"), folder02.join("my_file.txt")];
+        assert!(!folder_drop_is_refused(&mixed, &folder01));
+        // A dragged folder cannot receive itself or go inside itself.
+        assert!(folder_drop_is_refused(
+            &selection,
+            &folder01.join("folder03")
+        ));
+        assert!(folder_drop_is_refused(
+            &selection,
+            &folder01.join("folder03").join("folder04")
+        ));
+        assert!(folder_drop_is_refused(&[], &folder02));
     }
 
     #[test]
@@ -21273,7 +23446,7 @@ mod tests {
             let payload = serialize_tab(&original, (-200, 400));
             let fields: Vec<_> = payload.split('\t').collect();
             assert_eq!(&fields[6..9], &["-200", "400", "5"]);
-            assert_eq!(&fields[9..], &["grid", "3", "", "1", "0"]);
+            assert_eq!(&fields[9..], &["grid", "3", "", "1", "0", ""]);
             let (restored, drop) = deserialize_tab(&payload).unwrap();
             assert_eq!(drop, Some((-200, 400)));
             assert_eq!(tab_to_state(&restored), saved);
@@ -21335,6 +23508,31 @@ mod tests {
         assert!(Panel::from_detached(&saved, &dirs[..1], "Group").is_none());
     }
 
+    #[test]
+    fn a_preview_tab_travels_to_another_window_as_the_native_path_of_its_file() {
+        let folder = PathBuf::from("folder01");
+        let file = folder.join("my_file.txt");
+        let mut previewing = tab("folder01");
+        previewing.preview_file = Some("my_file.txt".into());
+        let tabs = [tab_from_state(previewing), tab_from_state(tab("folder02"))];
+        // Detached or dragged to another window: the file itself is carried.
+        let dirs: Vec<PathBuf> = tabs.iter().map(tabs::native_location).collect();
+        assert_eq!(dirs, [file.clone(), PathBuf::from("folder02")]);
+        let saved = panel(tabs.iter().map(tab_to_state).collect());
+        let arguments = crate::detached_view::arguments(&saved, &dirs, None).unwrap();
+        let packet = crate::detached_view::parse(arguments.into_iter().skip(1)).unwrap();
+        let restored = Panel::from_detached(&packet.view, &packet.dirs, "Group").unwrap();
+        assert_eq!(restored.tabs.tabs[0].current_path, folder);
+        assert_eq!(
+            restored.tabs.tabs[0].preview_file.as_deref(),
+            Some(file.as_path())
+        );
+        assert!(restored.tabs.tabs[1].preview_file.is_none());
+        // The single-tab payload carries it by name.
+        let (received, _) = deserialize_tab(&serialize_tab(&tabs[0], (0, 0))).unwrap();
+        assert_eq!(received.preview_file.as_deref(), Some(file.as_path()));
+    }
+
     fn tab(path: &str) -> TabState {
         TabState {
             tab_group_id: None,
@@ -21345,9 +23543,11 @@ mod tests {
             preview: false,
             show_hidden: false,
             group_mode: GroupMode::FoldersFirst,
+            group: favnyr_core::fs::GroupSettings::default(),
             zoom: None,
             item_arrangement: ItemArrangement::List,
             grid_zoom: None,
+            preview_file: None,
         }
     }
 

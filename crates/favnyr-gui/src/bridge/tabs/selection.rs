@@ -305,22 +305,33 @@ impl TabBook {
         }
     }
 
+    /// What a gesture on the tab at `index` applies to: the whole selection
+    /// when the tab belongs to it, otherwise that tab alone. The flag tells
+    /// which. The selection itself is left as it is.
+    pub(in crate::bridge) fn targets_of(&self, index: usize) -> Option<(Vec<TabId>, bool)> {
+        let id = self.tabs.get(index)?.id;
+        Some(if self.selected(id) {
+            (self.selected_ids(), true)
+        } else {
+            (vec![id], false)
+        })
+    }
+
     /// A context menu keeps a selection it belongs to, otherwise it targets
-    /// just the clicked tab. Neither case changes the active folder.
-    pub(in crate::bridge) fn select_context(&mut self, index: usize) -> usize {
+    /// just the clicked tab, which is not marked as selected for it: a
+    /// selection made elsewhere is released instead, back to the active tab
+    /// alone. Neither case changes the active folder. Empty for a tab hidden
+    /// in a collapsed group.
+    pub(in crate::bridge) fn select_context(&mut self, index: usize) -> Vec<TabId> {
         if !self.visible_indices().contains(&index) {
-            return 0;
+            return Vec::new();
         }
-        let Some(tab) = self.tabs.get(index) else {
-            return 0;
+        let Some((ids, in_selection)) = self.targets_of(index) else {
+            return Vec::new();
         };
-        let id = tab.id;
-        if !self.selected(id) {
-            self.selection.ids.clear();
-            self.selection.groups.clear();
-            self.selection.ids.insert(id);
-            self.selection.anchor = Some(Target::Tab(id));
+        if !in_selection {
+            self.reset_selection();
         }
-        self.selection_len()
+        ids
     }
 }

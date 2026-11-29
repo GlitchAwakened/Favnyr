@@ -1,5 +1,10 @@
-import { WidgetStyle } from "style.slint";
+import { Theme } from "../theme.slint";
 
+// The one scrollbar of the application, for scroll views and for the file
+// views alike. A thin line at rest, it widens while the pointer is over its
+// strip or drags it, and the whole strip catches the pointer, so it is easy
+// to grab. Its colors always come from the active theme, the base theme
+// included: the line takes the text color, the accent marks it while in use.
 export component ScrollHandle inherits Rectangle {
     in property <bool> horizontal;
     in property <length> extent;
@@ -7,6 +12,8 @@ export component ScrollHandle inherits Rectangle {
     in property <bool> enabled: true;
     in-out property <length> offset;
     callback scrolled();
+    // The pointer pressed the strip or one of its arrows, before any scroll.
+    callback grabbed();
     property <length> length: max(0px, root.horizontal ? root.width : root.height);
     property <length> inset: min(16px, root.length / 2);
     property <length> track-length: root.length - 2 * root.inset;
@@ -20,8 +27,10 @@ export component ScrollHandle inherits Rectangle {
     property <bool> start-hovered;
     property <bool> end-hovered;
     property <bool> hovered: root.start-hovered || root.end-hovered;
-    property <length> thickness: touch.has-hover || root.hovered ? 6px : 2px;
-    background: touch.has-hover || root.hovered ? WidgetStyle.menu : transparent;
+    // In use: hovered, or dragged even once the pointer left the strip.
+    property <bool> active: touch.has-hover || touch.pressed || root.hovered;
+    property <length> thickness: root.active ? 6px : 2px;
+    background: root.active ? Theme.foreground.with-alpha(0.06) : transparent;
     border-width: 1px; border-radius: 7px; clip: true;
     animate thickness { duration: 150ms; easing: ease-out; }
     accessible-role: slider;
@@ -44,12 +53,15 @@ export component ScrollHandle inherits Rectangle {
         width: root.horizontal ? root.thumb-length : root.thickness;
         height: root.horizontal ? root.thickness : root.thumb-length;
         border-radius: root.thickness / 2;
-        background: WidgetStyle.border;
+        background: root.active
+            ? Theme.accent-background.with-alpha(0.7)
+            : Theme.foreground.with-alpha(0.22);
     }
     touch := TouchArea {
         enabled: root.enabled && root.limit > 0px;
         pointer-event(e) => {
             if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                root.grabbed();
                 let p = root.horizontal ? self.mouse-x : self.mouse-y;
                 root.drag-start = p;
                 root.drag-offset = root.offset;
@@ -85,17 +97,22 @@ export component ScrollHandle inherits Rectangle {
             x: root.horizontal ? (index == 0 ? 4px : parent.width - self.width - 4px) : (parent.width - self.width) / 2;
             y: root.horizontal ? (parent.height - self.height) / 2 : (index == 0 ? 4px : parent.height - self.height - 4px);
             width: root.horizontal ? 6px : 8px; height: root.horizontal ? 8px : 6px;
-            opacity: touch.has-hover || root.hovered ? 1 : 0;
+            opacity: root.active ? 1 : 0;
             source: root.horizontal
                 ? (direction == 1 ? @image-url("../../../assets/icons/chevron-left.svg") : @image-url("../../../assets/icons/chevron-right.svg"))
                 : (direction == 1 ? @image-url("../../../assets/icons/chevron-up.svg") : @image-url("../../../assets/icons/chevron-down.svg"));
-            colorize: step.has-hover ? WidgetStyle.secondary : WidgetStyle.border;
+            colorize: step.has-hover ? Theme.accent-background : Theme.foreground.with-alpha(0.45);
         }
         step := TouchArea {
             enabled: root.enabled && root.limit > 0px;
             changed has-hover => {
                 if index == 0 { root.start-hovered = self.has-hover; }
                 else { root.end-hovered = self.has-hover; }
+            }
+            pointer-event(e) => {
+                if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                    root.grabbed();
+                }
             }
             clicked => { root.scroll-to(root.offset + direction * 10px); }
         }

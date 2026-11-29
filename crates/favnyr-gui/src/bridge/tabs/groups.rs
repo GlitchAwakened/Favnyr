@@ -54,29 +54,40 @@ pub(super) struct State {
     editor: RefCell<Option<Context>>,
 }
 
+/// What a context menu acts on, frozen when it opens.
+pub(super) enum MenuTarget<'a> {
+    /// Tabs chosen by the caller: a selection, or the right-clicked tab.
+    Tabs(Vec<TabId>),
+    /// Every member of a group, from its header.
+    Group(&'a str),
+}
+
 pub(super) fn prepare(
     window: &MainWindow,
     state: &AppState,
     session: &State,
     panel: usize,
-    group: Option<&str>,
+    target: MenuTarget<'_>,
 ) {
     session.context.borrow_mut().take();
     window.set_group_choices(ModelRc::default());
     window.set_group_can_remove(false);
+    window.set_tab_menu_preview(false);
     let panels = state.panels.borrow();
     let Some(panel) = panels.get(panel) else {
         return;
     };
     let book = &panel.tabs;
-    let ids = match group {
-        Some(id) => book
-            .tabs
-            .iter()
-            .filter(|t| t.tab_group_id.as_deref() == Some(id))
-            .map(|t| t.id)
-            .collect(),
-        None => book.selected_ids(),
+    let (ids, group) = match target {
+        MenuTarget::Group(id) => (
+            book.tabs
+                .iter()
+                .filter(|t| t.tab_group_id.as_deref() == Some(id))
+                .map(|t| t.id)
+                .collect(),
+            Some(id),
+        ),
+        MenuTarget::Tabs(ids) => (ids, None),
     };
     let context = Context {
         owner: book.identity,
@@ -104,6 +115,8 @@ pub(super) fn prepare(
     if let Some(g) = group.and_then(|id| book.groups.get(id)) {
         window.set_group_current_color(i32::from(g.color_slot));
     }
+    // A single preview tab offers its file instead of folder entries.
+    window.set_tab_menu_preview(indices.len() == 1 && book.tabs[indices[0]].preview_file.is_some());
     if let Some(&i) = indices.first() {
         window.set_tab_menu_folder_slot(i32::from(
             state
@@ -268,6 +281,15 @@ fn delete_group(
 
 pub(super) fn install(window: &MainWindow, state: &AppState) -> Rc<State> {
     let session = Rc::new(State::default());
+    // Files dragged over a tab land in that tab's folder: the hit-test reads
+    // the same projection the bar is drawn from.
+    let st = state.clone();
+    window.on_panel_tab_at(move |panel, position| {
+        st.panels
+            .borrow()
+            .get(panel as usize)
+            .map_or(-1, |p| p.tab_presentation.tab_at(position))
+    });
     let st = state.clone();
     window.on_tab_drop_gap(move |panel, position, groups| {
         let panels = st.panels.borrow();
@@ -334,7 +356,7 @@ pub(super) fn install(window: &MainWindow, state: &AppState) -> Rc<State> {
                 source.tabs.focus_group(&id);
             }
             publish(&w, &st, panel as usize);
-            prepare(&w, &st, &target, panel as usize, Some(&id));
+            prepare(&w, &st, &target, panel as usize, MenuTarget::Group(&id));
         }
     });
 

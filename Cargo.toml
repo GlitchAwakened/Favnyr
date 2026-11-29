@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/favnyr-core", "crates/favnyr-gui"]
 
 [workspace.package]
-version      = "0.3.8"
+version      = "0.3.9"
 edition      = "2024"
 rust-version = "1.92"
 license      = "GPL-3.0-or-later"
@@ -13,7 +13,8 @@ repository   = "https://github.com/GlitchAwakened/Favnyr"
 # Keep the runtime and compiler on the same tested Slint release. The UI uses
 # dynamic GridLayout rows introduced after 1.13, so silently selecting an older
 # MSRV-compatible release would fail in the build script.
-slint              = "=1.18.1"
+# Exposes monitor and placement APIs from the already used Winit backend.
+slint              = { version = "=1.18.1", features = ["unstable-winit-030"] }
 slint-build        = "=1.18.1"
 serde              = { version = "1", features = ["derive"] }
 toml               = "0.9"
@@ -22,10 +23,28 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"]
 thiserror          = "2"
 anyhow             = "1"
 notify             = "8"
-# 100% Rust image decoding (no C, no network) for previews.
+# 100% Rust image decoding (no C, no network) for previews. These readers are
+# also where the preview extension list comes from, so adding a format here
+# needs no code: `is_image_preview_extension` asks the crate what was compiled.
+#
+# Two features look useful and are traps. `dds` enables no reader at all: the
+# crate answers `false` for that format whatever is asked, and its own test
+# says so. `avif` is the ENCODER; decoding would need `avif-native` and its C
+# library, and enabling it would make the crate claim AVIF is readable, so such
+# a file would be announced as previewable and then show nothing. Those go to a
+# local tool instead. `exr` fails the dependency policy, and `qoi` with `pnm`
+# were weighed and dropped twice.
 image              = { version = "0.25", default-features = false, features = [
     "jpeg", "png", "gif", "webp", "bmp", "tiff", "tga", "hdr", "ico",
 ] }
+# JPEG XL, which `image` does not carry. The decoder of the JPEG XL project
+# itself, the one Chrome and Firefox use, and the crate it publishes to plug
+# into `image`: it registers a reader and a signature, after which the ordinary
+# reader path decodes the format and the usual ceilings apply to it.
+# Its core forbids unsafe code outright, and the Brotli decompressor it can use
+# for compressed metadata boxes is an optional feature left off: previews need
+# pixels, not metadata.
+jxl-image-rs-integration = "0.8"
 
 # --- Cross-platform dependencies — all offline, checked by cargo-deny ---
 # Known cross-OS folders (XDG on Linux / %APPDATA% on Windows).

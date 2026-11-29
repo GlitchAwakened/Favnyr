@@ -206,7 +206,8 @@ fn record_success(
             .unwrap_or_else(|| store.add_assoc(&handler.name, &handler.key)),
     };
     store.record_use(&id, Some(ext));
-    if set_default && !ext.is_empty() {
+    // A file without an extension makes it the default for such files.
+    if set_default {
         store.set_default_ext(&id, ext, true);
     }
 }

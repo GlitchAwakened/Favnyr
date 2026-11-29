@@ -5,6 +5,65 @@ import { ColumnInfo, ItemRect } from "types.slint";
 import { Dismiss, TextMetrics } from "globals.slint";
 import { Theme, Tokens } from "theme.slint";
 import { DeferredLineEditFocus, EditLineEdit, NavIconButton } from "controls.slint";
+import { Button } from "widgets/buttons.slint";
+
+// Header of a section of the listing: a chevron, the title, the member count,
+// then a hairline to the right edge. That line is the one continuous
+// horizontal mark of the view, and what tells a header from a row. The view's
+// own pointer handling toggles the section and resolves the hover, as it does
+// for rows, so this component stays passive.
+export component SectionHeaderView inherits Rectangle {
+    in property <string> title;
+    in property <int> count;
+    in property <bool> collapsed;
+    in property <bool> hovered;
+    background: root.hovered ? Theme.foreground.with-alpha(0.05) : transparent;
+    accessible-role: button;
+    accessible-label: root.title;
+    accessible-expandable: true;
+    accessible-expanded: !root.collapsed;
+    HorizontalLayout {
+        padding-left: Tokens.gutter;
+        padding-right: 12px;
+        spacing: 6px;
+        Rectangle {
+            width: 10px;
+            Image {
+                x: 0px;
+                y: (parent.height - self.height) / 2;
+                width: 10px;
+                height: 10px;
+                source: root.collapsed
+                    ? @image-url("../../assets/icons/chevron-right.svg")
+                    : @image-url("../../assets/icons/chevron-down.svg");
+                colorize: Theme.foreground.with-alpha(0.7);
+            }
+        }
+        Text {
+            text: root.title;
+            font-size: 12px;
+            font-weight: 600;
+            color: Theme.foreground;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.count;
+            font-size: 11px;
+            color: Theme.foreground.with-alpha(0.55);
+            vertical-alignment: center;
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+            Rectangle {
+                x: 0px;
+                y: (parent.height - 1px) / 2;
+                width: parent.width;
+                height: 1px;
+                background: Tokens.hairline;
+            }
+        }
+    }
+}
 
 export component ColumnHeader inherits Rectangle {
     callback clicked();
@@ -27,7 +86,6 @@ export component ColumnHeader inherits Rectangle {
     /// Current width (read-only — provided by the parent: `width-of(id)`).
     in property <length> column-width: 100px;
     in property <string> label;
-    in property <string> column-id;
     in property <bool> active: false;
     in property <bool> asc: true;
     in property <length> min-col-width: 60px;
@@ -388,6 +446,10 @@ export component ViewStatusMessage inherits Rectangle {
     in property <string> hint;
     in property <image> icon;
     in property <brush> icon-color: Tokens.danger;
+    /// A way out offered under the explanation. Empty for a state nobody can
+    /// act on, which is what the other uses of this panel describe.
+    in property <string> action-label;
+    callback action();
     background: Theme.background;
     VerticalLayout {
         alignment: center;
@@ -411,6 +473,14 @@ export component ViewStatusMessage inherits Rectangle {
             text: root.hint; font-size: 11px;
             color: Theme.foreground.with-alpha(0.5);
             horizontal-alignment: left; wrap: word-wrap;
+        }
+        if root.action-label != "" : HorizontalLayout {
+            alignment: start;
+            padding-top: 5px;
+            Button {
+                text: root.action-label;
+                clicked => { root.action(); }
+            }
         }
     }
 }
@@ -510,7 +580,6 @@ export component FileItemView inherits Rectangle {
     in property <string> size;
     in property <string> modified;
     in property <string> created;
-    in property <bool> is-dir;
     in property <bool> is-symlink;        // symbolic link / junction
     in property <bool> content-remote;
     in property <bool> is-share;          // root of a network share
@@ -835,6 +904,7 @@ export component FilterBar inherits Rectangle {
     in property <bool> take-keyboard: false;
     /// The field has taken the keyboard.
     callback focused();
+    out property <bool> has-keyboard: input.has-focus;
     /// A key the field does not claim, offered to the application.
     callback app-key(KeyEvent) -> bool;
 
@@ -873,6 +943,11 @@ export component FilterBar inherits Rectangle {
     // given on `DeferredLineEditFocus`.
     property <bool> focus-armed: false;
     init => { root.focus-armed = root.editable && root.take-keyboard; }
+    /// Gives the field the keyboard now, for a bar that stays in the tree and
+    /// is shown again rather than created.
+    public function take-keyboard-now() {
+        root.focus-armed = root.editable;
+    }
     DeferredLineEditFocus {
         armed <=> root.focus-armed;
         // The bar is born holding the character that brought it up, and a

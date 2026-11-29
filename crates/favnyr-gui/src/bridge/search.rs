@@ -163,7 +163,8 @@ pub(super) fn active(state: &AppState) -> bool {
 }
 
 pub(super) fn reject_ambiguous_destination(window: &MainWindow, state: &AppState) -> bool {
-    if state.with_tabs(|book| book.group_page().is_some()) {
+    // A group page or a preview is not a folder to paste or create into.
+    if !state.with_tabs(TabBook::shows_listing) {
         return true;
     }
     if !active(state) {
@@ -306,7 +307,7 @@ pub(super) fn restart(window: &MainWindow, state: &AppState, index: usize) -> bo
             return false;
         };
         let tab = &panel.tabs.tabs[panel.tabs.active];
-        if panel.tabs.group_page().is_some() || tab.ext_filter_on {
+        if !panel.tabs.shows_listing() || tab.ext_filter_on {
             None
         } else {
             panel.search.as_ref().map(|s| s.query.clone())
@@ -475,10 +476,9 @@ fn append(state: &AppState, index: usize) {
         now_unix: now_unix(),
         big_icon: tab.preview,
         grid: tab.item_arrangement == ItemArrangement::Grid,
-        zoom: tab.zoom,
         compact_icon_rows: config.compact_icon_rows_in_preview,
-        item_spacing: config.view_item_spacing,
-        group_mode: GroupMode::Mixed,
+        colored_folders: false,
+        sections: None,
         annotations: &annotations,
         thumb_cache: Some(&state.thumb_cache),
     };
@@ -568,47 +568,63 @@ fn reorder_panel(panel: &mut Panel, config: &Config) {
         .ok()
         .and_then(|i| panel.rows_model.row_data(i))
         .map(|r| row_path(&r));
-    let mut existing: HashMap<PathBuf, FileRow> = (0..panel.rows_model.row_count())
-        .filter_map(|i| panel.rows_model.row_data(i))
+    // Sections apply once the scan is complete: batches still arriving are
+    // appended flat, and a sectioned model would mislay them. Results have no
+    // manual order, so the tab's criterion decides alone.
+    let sections = panel
+        .search
+        .as_ref()
+        .filter(|session| session.finished)
+        .and_then(|_| effective_sections(tab.group, false));
+    // Rows hidden by a collapsed section belong to the listing too.
+    let mut existing: HashMap<PathBuf, FileRow> = panel
+        .listing(false)
+        .rows
+        .into_iter()
         .map(|r| (row_path(&r), r))
         .collect();
     let Some(session) = &mut panel.search else {
         return;
     };
-    rfs::sort_with_secondary(
-        &mut session.entries,
-        tab.sort.column,
-        tab.sort.order,
-        tab.group_mode,
-        tab.sort.secondary,
+    sort_entries(&mut session.entries, tab.sort, tab.group_mode, sections);
+    let (sections, tags) = section_runs(
+        &session.entries,
+        sections.as_ref(),
+        now_unix(),
         mtime_offset(),
     );
-    let mut rows: Vec<FileRow> = session
+    let rows: Vec<FileRow> = session
         .entries
         .iter()
-        .filter_map(|e| existing.remove(&e.path))
+        .zip(tags)
+        .filter_map(|(entry, tag)| {
+            existing.remove(&entry.path).map(|mut row| {
+                row.section = tag;
+                row
+            })
+        })
         .collect();
-    if tab.group_mode == GroupMode::ColoredFoldersFirst {
-        group_colored_folder_rows(&mut rows);
-    }
-    layout_rows(
-        &mut rows,
-        tab.zoom,
+    let cursor = position_in(&rows, cursor);
+    let anchor = position_in(&rows, anchor);
+    let previous_cursor = tab.cursor;
+    let (cursor, anchor) = arrange_rows(
+        panel,
+        Listing {
+            rows,
+            sections,
+            colored_folders: false,
+        },
+        cursor,
+        anchor,
         config.compact_icon_rows_in_preview,
         config.view_item_spacing,
     );
     let tab = &mut panel.tabs.tabs[panel.tabs.active];
-    let previous_cursor = tab.cursor;
-    tab.cursor = cursor
-        .and_then(|p| rows.iter().position(|r| row_path(r) == p))
-        .map_or(-1, |i| i as i32);
-    tab.selection_anchor = anchor
-        .and_then(|p| rows.iter().position(|r| row_path(r) == p))
-        .map_or(-1, |i| i as i32);
+    tab.cursor = cursor;
+    tab.selection_anchor = anchor;
     if tab.cursor >= 0 && tab.cursor != previous_cursor {
         tab.scroll_gen += 1;
     }
-    panel.replace_rows(rows);
 }
 
 fn publish(window: &MainWindow, state: &AppState, index: usize) {
@@ -941,7 +957,8 @@ mod tests {
             assert!(Rc::ptr_eq(&panel.rows_model, &initial_model));
             assert!(panel.rows_model.row_data(0).unwrap().selected);
             assert_eq!(count_selected(&*panel.rows_model), 1);
-            let range = arranged_model_geometry(&*panel.rows_model, grid).render_range(0.0, 300.0);
+            let range = arranged_model_geometry(&*panel.rows_model, panel.sectioned_grid())
+                .render_range(0.0, 300.0);
             assert_eq!(panel.rendered_rows_model.row_count(), range.len());
             assert!(range.len() < 100);
             let mut next_y = 0.0;
@@ -986,10 +1003,9 @@ mod tests {
             now_unix: 0,
             big_icon: false,
             grid: false,
-            zoom: LIST_DEFAULT_ZOOM,
             compact_icon_rows: false,
-            item_spacing: 0,
-            group_mode: GroupMode::Mixed,
+            colored_folders: false,
+            sections: None,
             annotations: &annotations,
             thumb_cache: None,
         };
@@ -1078,5 +1094,83 @@ mod tests {
         let cancellation = panel.search.as_ref().unwrap().cancel.clone();
         panel.search = None;
         assert!(cancellation.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn recursive_search_results_take_sections_once_the_scan_is_complete() {
+        let root = PathBuf::from("folder01");
+        let sizes = [0u64, 5_000_000, 10];
+        let entries: Vec<Entry> = sizes
+            .iter()
+            .enumerate()
+            .map(|(index, &size)| Entry {
+                name: format!("report{index}.txt"),
+                path: root.join(format!("folder{index:02}/report{index}.txt")),
+                size_bytes: Some(size),
+                mtime_unix: None,
+                created_unix: None,
+                is_dir: false,
+                kind: FileKind::File,
+                hidden: false,
+                is_symlink: false,
+                content_remote: false,
+                is_share: false,
+                executable: false,
+            })
+            .collect();
+        let rows: Vec<FileRow> = entries
+            .iter()
+            .map(|entry| FileRow {
+                name: entry.name.as_str().into(),
+                path: entry
+                    .path
+                    .parent()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+                    .into(),
+                visual_h: 28.0,
+                ..Default::default()
+            })
+            .collect();
+        let mut panel = Panel::with_mode(root.clone(), columns::default_columns(), 0, false);
+        panel.tabs.tabs[0].group.by = Some(GroupBy::Size);
+        panel.tabs.tabs[0].sort = SortState {
+            column: SortColumn::Size,
+            order: SortOrder::Asc,
+            secondary: None,
+        };
+        let mut running = session(&root, entries.clone());
+        running.finished = false;
+        panel.search = Some(running);
+        panel.replace_rows(rows.clone());
+        reorder_panel(&mut panel, &Config::default());
+        assert!(panel.sections.borrow().is_empty());
+        assert!(
+            (0..panel.rows_model.row_count()).all(|i| panel
+                .rows_model
+                .row_data(i)
+                .unwrap()
+                .section
+                < 0)
+        );
+
+        panel.search = Some(session(&root, entries));
+        panel.replace_rows(rows);
+        reorder_panel(&mut panel, &Config::default());
+        let sections = panel.sections.borrow();
+        assert_eq!(sections.len(), 3);
+        assert_eq!(
+            sections.iter().map(|s| s.count).collect::<Vec<_>>(),
+            [1, 1, 1]
+        );
+        let tags: Vec<i32> = (0..panel.rows_model.row_count())
+            .map(|i| panel.rows_model.row_data(i).unwrap().section)
+            .collect();
+        assert_eq!(tags, [0, 1, 2]);
+        assert_eq!(
+            row_path(&panel.rows_model.row_data(2).unwrap()),
+            root.join("folder01/report1.txt")
+        );
     }
 }

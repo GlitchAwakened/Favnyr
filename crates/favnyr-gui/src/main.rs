@@ -23,7 +23,7 @@ use anyhow::{Context, Result};
 use slint::ComponentHandle;
 use tracing::{info, warn};
 
-use favnyr_core::{Config, WorkspaceState, logging, paths};
+use favnyr_core::{Config, WorkspaceState, file_uri, logging, paths};
 
 mod actions;
 mod archives;
@@ -32,13 +32,21 @@ mod bridge;
 mod clipboard;
 mod cloud_content_guard;
 mod detached_view;
+mod favorites_view;
 mod file_drag;
-mod file_uri;
+#[cfg(all(target_os = "linux", feature = "xdg-portal-filechooser-backend"))]
+mod filechooser;
 mod i18n;
+mod item_geometry;
 #[cfg(target_os = "linux")]
 mod linportable;
+mod navigation_history;
 mod openwith;
+mod path_bar;
+mod preview_images;
+mod row_labels;
 mod shellmenu;
+mod sidebar;
 mod tab_transfer;
 #[cfg(test)]
 mod test_support;
@@ -48,6 +56,7 @@ mod transfer;
 mod widget_tests;
 #[cfg(windows)]
 mod winddrag;
+mod window_placement;
 mod winmsg;
 #[cfg(windows)]
 mod winportable;
@@ -86,6 +95,26 @@ enum StartupRequest {
     /// Desktop launch: one folder per argument, opened as tabs in a new window.
     Folders(Vec<PathBuf>),
     InvalidLocation(OsString),
+    /// An address whose scheme names a location no filesystem call reaches.
+    /// The window opens where it normally would and says so, rather than
+    /// making a tab of something that is not a path.
+    ForeignUri(String),
+}
+
+impl StartupRequest {
+    /// Does this instance live beside another one rather than owning the
+    /// session? A folder launch and every detached window share the
+    /// configuration, the workspace and the log file with the instance that
+    /// spawned them, and must leave all three as they found them.
+    fn is_ephemeral(&self) -> bool {
+        matches!(
+            self,
+            Self::DetachedTab { .. }
+                | Self::DetachedView { .. }
+                | Self::DetachedState(_)
+                | Self::Folders(_)
+        )
+    }
 }
 
 fn parse_startup_request(args: impl IntoIterator<Item = OsString>) -> StartupRequest {
@@ -182,6 +211,11 @@ fn parse_startup_request(args: impl IntoIterator<Item = OsString>) -> StartupReq
                 return StartupRequest::InvalidLocation(argument);
             };
             dir
+        } else if let Some(text) = argument.to_str()
+            && favnyr_core::address::foreign_uri_scheme(text).is_some()
+        {
+            // Not a path, and nothing downstream could treat it as one.
+            return StartupRequest::ForeignUri(text.to_owned());
         } else {
             PathBuf::from(argument)
         };
@@ -403,8 +437,21 @@ fn install_console_ctrl_handler(window: &MainWindow) {
 }
 
 fn main() -> Result<()> {
+    // Dispatch before logs, configuration creation and workspace restoration.
+    if let Some(mode) = std::env::args_os().nth(1)
+        && (mode == "--portal-filechooser" || mode == "--portal-filechooser-dialog")
+    {
+        #[cfg(all(target_os = "linux", feature = "xdg-portal-filechooser-backend"))]
+        return filechooser::run(mode == "--portal-filechooser-dialog");
+        #[cfg(not(all(target_os = "linux", feature = "xdg-portal-filechooser-backend")))]
+        anyhow::bail!("This build does not include the optional FileChooser backend");
+    }
     let t_start = std::time::Instant::now();
-    logging::init();
+    // Public arguments are folder paths or local file URIs, one per tab.
+    // Parsing performs no filesystem probes, which is why it can come before
+    // the log: the kind of instance decides who may reset the shared file.
+    let startup = parse_startup_request(std::env::args_os().skip(1));
+    logging::init(!startup.is_ephemeral());
     paths::ensure_dirs().context("creating XDG directories")?;
 
     let mut config = Config::load_or_default(&paths::config_path()).unwrap_or_else(|err| {
@@ -412,10 +459,8 @@ fn main() -> Result<()> {
         Config::default()
     });
 
-    // Public arguments are folder paths or local file URIs, one per tab.
-    // Parsing performs no filesystem probes.
-    let startup = parse_startup_request(std::env::args_os().skip(1));
     let mut invalid_location = None;
+    let mut foreign_uri = None;
     let (startup_dirs, detached_pos, startup_tab_bar, detached_settings) = match startup {
         StartupRequest::Normal => (None, None, 0, None),
         StartupRequest::Folders(dirs) => {
@@ -424,6 +469,11 @@ fn main() -> Result<()> {
         StartupRequest::InvalidLocation(location) => {
             warn!(location = %location.to_string_lossy(), "invalid startup location");
             invalid_location = Some(location);
+            (None, None, 0, None)
+        }
+        StartupRequest::ForeignUri(uri) => {
+            info!(uri = %uri, "startup address offered to the desktop");
+            foreign_uri = Some(uri);
             (None, None, 0, None)
         }
         // A torn-off tab is a torn-off view holding one tab: the two protocols
@@ -539,7 +589,10 @@ fn main() -> Result<()> {
         // A normal instance sanitizes any size incompatible with the
         // current monitor. A detached instance stays ephemeral and never modifies this
         // global preference.
+        // Position restoration validates the requested size against its own
+        // target screen once native monitor information becomes available.
         if startup_dirs.is_none()
+            && !config.restore_window_position
             && (config.window_width != restored.0 || config.window_height != restored.1)
         {
             info!(
@@ -578,6 +631,9 @@ fn main() -> Result<()> {
     if let Some(location) = invalid_location {
         bridge::show_invalid_startup_location_notice(&window, &state, &location.to_string_lossy());
     }
+    if let Some(uri) = foreign_uri {
+        bridge::show_startup_foreign_uri(&window, &state, &uri);
+    }
 
     // Ctrl+C / Ctrl+Break from the terminal → clean exit (dev). Installed
     // right before the loop (the event loop exists → `invoke_from_event_loop` OK).
@@ -599,7 +655,7 @@ fn main() -> Result<()> {
     // state), and the tab — already on the other instance — would be "recreated" on
     // the next launch.
     if startup_dirs.is_none() && !bridge::suppress_workspace_persist() {
-        bridge::persist_window_size(&window, &state);
+        bridge::persist_window_geometry(&window, &state);
         state.persist_workspace();
     }
 
@@ -731,6 +787,25 @@ mod tests {
         assert_eq!(
             parse_startup_request([OsString::new()]),
             StartupRequest::InvalidLocation(OsString::new())
+        );
+    }
+
+    /// An address whose scheme names another world opens the window where it
+    /// normally would, with a word about it, instead of becoming a tab on a
+    /// location that is not a path.
+    #[test]
+    fn startup_foreign_uri_is_offered_to_the_desktop_rather_than_opened() {
+        for argument in ["smb://device01/folder01", "sftp://device01/", "smb://"] {
+            assert_eq!(
+                parse_startup_request([OsString::from(argument)]),
+                StartupRequest::ForeignUri(argument.to_owned()),
+                "{argument}"
+            );
+        }
+        // A path that merely looks unusual stays a folder.
+        assert_eq!(
+            parse_startup_request([OsString::from("/folder01/folder02")]),
+            StartupRequest::Folders(vec![PathBuf::from("/folder01/folder02")])
         );
     }
 

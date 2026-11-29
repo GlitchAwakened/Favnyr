@@ -15,6 +15,11 @@ publish = false   # application (never published to crates.io)
 name = "favnyr"
 path = "src/main.rs"
 
+[features]
+default = []
+# Native Linux backend only; portable sandboxed packages must leave it disabled.
+xdg-portal-filechooser-backend = ["dep:zbus", "dep:xdg-mime", "dep:mime", "dep:wayland-client", "dep:wayland-backend", "dep:wayland-protocols", "dep:x11rb"]
+
 [dependencies]
 favnyr-core = { path = "../favnyr-core" }
 slint       = { workspace = true }
@@ -28,6 +33,14 @@ toml        = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wl-clipboard-rs = { workspace = true }
+zbus = { version = "=5.16.0", optional = true }
+xdg-mime = { version = "0.4", optional = true }
+# The MIME value type used by xdg-mime's public API.
+mime = { version = "0.3", optional = true }
+wayland-client = { version = "=0.31.14", optional = true }
+wayland-backend = { version = "=0.3.15", features = ["client_system", "dlopen"], optional = true }
+wayland-protocols = { version = "=0.32.12", features = ["client", "unstable", "staging"], optional = true }
+x11rb = { version = "=0.13.2", optional = true }
 
 # Native Windows integrations (Shell, COM/OLE, WinRT). Feature-gated to the
 # APIs Favnyr actually calls; build-time bindings only, backed by system DLLs.
@@ -86,12 +99,11 @@ winresource = "0.1"
 # installed on the side and invoked by hand or by the release workflow, so it
 # is not a dependency of the project and nothing here reaches `Cargo.lock`.
 #
-# The package is named after the binary rather than after this crate, and it
-# carries exactly the three files the portable archive carries: the executable,
-# the icon, and the desktop entry whose `Icon=favnyr` line dictates where the
-# icon has to land.
+# Native Linux packages include the optional portal backend and its activation
+# metadata. Building the application directly still leaves the feature off.
 [package.metadata.deb]
 name = "favnyr"
+features = ["xdg-portal-filechooser-backend"]
 maintainer = "GlitchAwakened <314985819+GlitchAwakened@users.noreply.github.com>"
 copyright = "2025-2026, GlitchAwakened"
 # A short notice rather than the licence itself: a Debian system already ships
@@ -107,18 +119,21 @@ priority = "optional"
 # where every line travels as it stands, so wrapping it here is what keeps it
 # readable in a package manager.
 extended-description = """
-Favnyr is a lightweight file browser for Windows and Linux. At its core are
-workspaces: separate environments that keep their own views, tabs, folders,
-layouts, and display settings. You could have one workspace for work, another
-for games, and another for learning a new subject, then switch between them in
-just two clicks. Favorites remain shared and persistent across all workspaces.
+Favnyr is a lightweight file browser. At its core are workspaces: separate
+environments that keep their own views, tabs, folders, layouts, and display
+settings. You could have one workspace for work, another for games, and
+another for learning a new subject, then switch between them in just two
+clicks. Favorites remain shared and persistent across all workspaces.
 
 Each workspace can contain multiple split views and movable tabs. Tabs can be
 dragged between views, detached, or dropped onto another view to create a new
 split layout.
 
 Favnyr also includes shortcuts, local and network drives, configurable keyboard
-shortcuts, and custom commands."""
+shortcuts, and custom commands.
+
+It can also replace the system's file picker if desired (disabled by
+default)."""
 # Resolved by dpkg-shlibdeps from the binary itself, which is why the package
 # has to be built where it will be installed: a library floor read on a newer
 # distribution would be wrong for an older one.
@@ -126,10 +141,13 @@ depends = "$auto"
 # Each one widens what Favnyr can do without being needed to start it: video
 # and PDF thumbnails, then the archive recipes. The alternative covers the
 # 7-Zip package being renamed between releases.
-suggests = "ffmpeg, poppler-utils, 7zip | p7zip-full"
+suggests = "ffmpeg, poppler-utils, 7zip | p7zip-full, xdg-desktop-portal"
 assets = [
     ["target/release/favnyr", "usr/bin/", "755"],
     ["../../packaging/favnyr.desktop", "usr/share/applications/", "644"],
+    ["../../packaging/io.github.glitchawakened.Favnyr.metainfo.xml", "usr/share/metainfo/", "644"],
+    ["../../packaging/portal/favnyr.portal", "usr/share/xdg-desktop-portal/portals/", "644"],
+    ["../../packaging/portal/org.freedesktop.impl.portal.desktop.favnyr.service", "usr/share/dbus-1/services/", "644"],
     [
         "assets/favnyr.svg",
         "usr/share/icons/hicolor/scalable/apps/favnyr.svg",
@@ -146,10 +164,29 @@ assets = [
 # `/usr/share/licenses`, where Debian expects a reference to a shared copy.
 [package.metadata.generate-rpm]
 name = "favnyr"
+# Who the package comes from. Left out, an RPM reports no vendor at all, and a
+# software centre showing the file before installing it has no one to name.
+vendor = "GlitchAwakened"
 summary = "Modern and lightweight file manager"
+# The packaging tool fills both the summary and the description from this one
+# line: it offers no separate long description, and a summary spanning several
+# lines is itself a packaging fault. The full text therefore reaches the user
+# through the AppStream metadata, which is what a software centre reads, while
+# `dnf info` shows this line alone.
 assets = [
     { source = "target/release/favnyr", dest = "/usr/bin/favnyr", mode = "755" },
     { source = "../../packaging/favnyr.desktop", dest = "/usr/share/applications/favnyr.desktop", mode = "644" },
+    { source = "../../packaging/io.github.glitchawakened.Favnyr.metainfo.xml", dest = "/usr/share/metainfo/io.github.glitchawakened.Favnyr.metainfo.xml", mode = "644" },
+    { source = "../../packaging/portal/favnyr.portal", dest = "/usr/share/xdg-desktop-portal/portals/favnyr.portal", mode = "644" },
+    { source = "../../packaging/portal/org.freedesktop.impl.portal.desktop.favnyr.service", dest = "/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.favnyr.service", mode = "644" },
     { source = "assets/favnyr.svg", dest = "/usr/share/icons/hicolor/scalable/apps/favnyr.svg", mode = "644" },
     { source = "../../LICENSE", dest = "/usr/share/licenses/favnyr/LICENSE", mode = "644", doc = true },
 ]
+
+# The optional file picker answers requests that reach it through the desktop
+# portal, and nothing else needs it. A recommendation rather than a hard
+# dependency, since Favnyr is a complete file manager without it, but stated
+# all the same: enabling the setting on a system without the portal would
+# otherwise fail with nothing to explain why.
+[package.metadata.generate-rpm.recommends]
+xdg-desktop-portal = "*"

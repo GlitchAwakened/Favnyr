@@ -5,6 +5,56 @@ import { LineEdit, ScrollView } from "widgets.slint";
 import { Dismiss, KeyAdapter, Tip } from "globals.slint";
 import { Theme, Tokens } from "theme.slint";
 
+// Render last in a window so hints stay above menus and content.
+export component TooltipOverlay inherits Rectangle {
+    in property <length> available-width;
+    in property <length> available-height;
+    visible: Tip.text != "";
+    x: clamp(Tip.x, 4px, max(4px, root.available-width - self.width - 4px));
+    y: clamp(Tip.y, 4px, max(4px, root.available-height - self.height - 4px));
+    width: min(gtip.preferred-width + 14px, 520px, max(1px, root.available-width - 8px));
+    height: max(24px, gtip.preferred-height + 10px);
+    background: Theme.tooltip-background;
+    border-radius: 4px;
+    drop-shadow-blur: 6px;
+    drop-shadow-color: Theme.shadow.with-alpha(0.4);
+    gtip := Text {
+        x: 7px;
+        y: (root.height - self.height) / 2;
+        width: max(1px, root.width - 14px);
+        height: self.preferred-height;
+        text: Tip.text;
+        font-size: 11px;
+        color: Theme.tooltip-foreground;
+        wrap: word-wrap;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// Chevron of a tree row: right while folded, down while unfolded, nothing
+// when the node has no child. Purely visual, so a row can place its own
+// pointer area over it: the row decides what a click there means. Dimmed
+// while a listing of the node is on its way.
+export component TreeChevron inherits Rectangle {
+    in property <bool> expandable: true;
+    in property <bool> expanded: false;
+    in property <bool> loading: false;
+    in property <bool> highlighted: false;
+    width: 16px;
+    if root.expandable : Image {
+        width: 12px;
+        height: 12px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        source: root.expanded
+            ? @image-url("../../assets/icons/chevron-down.svg")
+            : @image-url("../../assets/icons/chevron-right.svg");
+        colorize: Theme.foreground.with-alpha(
+            root.loading ? 0.3 : root.highlighted ? 0.85 : 0.5);
+    }
+}
+
 export component NavIconButton inherits Rectangle {
     callback clicked();
     /// Variant with position: (button x, y BELOW the button + 4px), in
@@ -12,13 +62,10 @@ export component NavIconButton inherits Rectangle {
     /// path used for tooltip positioning (`Tip`). Used by buttons that
     /// OPEN a menu anchored below them. Emitted in addition to `clicked`.
     callback clicked-at(length, length);
-    in property <string> glyph;
     in property <image> icon;
     in property <string> tooltip-text;
     in property <bool> enabled: true;
     in property <bool> selected: false;
-    /// Unicode glyph size (ignored if `icon` is set).
-    in property <length> glyph-size: 18px;
     /// false = does NOT increment the global Dismiss counter on click. REQUIRED for
     /// a button that OPENS a menu: MainWindow's (deferred) `changed dismiss-watch`
     /// would otherwise close the menu right AFTER it opens — the same
@@ -40,13 +87,6 @@ export component NavIconButton inherits Rectangle {
         colorize: Theme.foreground;
         horizontal-alignment: center;
         vertical-alignment: center;
-    }
-    if root.icon.width == 0 : Text {
-        text: root.glyph;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        font-size: root.glyph-size;
-        color: Theme.foreground;
     }
 
     touch := TouchArea {
@@ -73,16 +113,9 @@ export component NavIconButton inherits Rectangle {
 
 // Text field with EDITING shortcuts wired explicitly.
 //
-// Slint normally handles Ctrl+A/C/X/V in its `TextInput`… but only if
-// the backend delivers the LETTER (`text == "a"`): its shortcut resolution
-// only compares letters, and an earlier check rejects CONTROL characters
-// before even getting there. Depending on the keyboard layer, Ctrl+A can arrive
-// as `"\u{1}"` (SOH) rather than `"a"` — the editing shortcuts then become
-// silently inert, including in our popups.
-//
-// `TextInput` calls this `key-pressed` callback BEFORE its own handling: we
-// therefore cover both encodings, once and for all, for every
-// field (this component is used in place of `LineEdit`).
+// Resolve editing letters before the built-in text engine, including the
+// configured layout fallback. Retain only unambiguous control-code aliases:
+// U+0016 and U+0018 are Slint's ControlR and MetaR, never paste or cut events.
 export component EditTextInput inherits TextInput {
     /// Applies Ctrl+A/C/X/V and returns `true` if the key was consumed.
     /// Public: fields that already have their own `key-pressed` (Escape…)
@@ -100,11 +133,11 @@ export component EditTextInput inherits TextInput {
                 return true;
             }
             // Cut/paste make no sense on a read-only field.
-            if (!self.read-only && (k == "X" || ev.text == "\u{18}")) {
+            if (!self.read-only && k == "X") {
                 self.cut();
                 return true;
             }
-            if (!self.read-only && (k == "V" || ev.text == "\u{16}")) {
+            if (!self.read-only && k == "V") {
                 self.paste();
                 return true;
             }
@@ -151,11 +184,11 @@ export component EditLineEdit inherits LineEdit {
                     self.copy();
                     return accept;
                 }
-                if (k == "X" || ev.text == "\u{18}") {
+                if (k == "X") {
                     self.cut();
                     return accept;
                 }
-                if (k == "V" || ev.text == "\u{16}") {
+                if (k == "V") {
                     self.paste();
                     return accept;
                 }
@@ -431,10 +464,9 @@ export component WsButton inherits Rectangle {
     touch := TouchArea { clicked => { root.clicked(); } }
 }
 
-// Small icon button (glyph OR SVG image) with an optional tooltip.
+// Small SVG icon button with an optional tooltip.
 export component WsIconBtn inherits Rectangle {
     callback clicked();
-    in property <string> glyph;       // used if `icon` is not provided
     in property <image> icon;
     in property <string> tooltip;     // tooltip (empty = none)
     in property <bool> danger: false;
@@ -470,20 +502,15 @@ export component WsIconBtn inherits Rectangle {
                     ? (root.danger ? Tokens.danger : Theme.foreground)
                     : Theme.foreground.with-alpha(0.6)));
     }
-    if root.icon.width == 0 : Text {
-        text: root.glyph;
-        font-size: 14px;
-        color: root.amber
-            ? Tokens.warning
-            : (touch.has-hover
-                ? (root.danger ? Tokens.danger : Theme.foreground)
-                : Theme.foreground.with-alpha(0.6));
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
 
     touch := TouchArea {
-        clicked => { root.clicked(); }
+        // The tooltip goes with the click. A button the click removes, such
+        // as the delete button of a list line, never sees the pointer leave,
+        // and its tooltip would otherwise stay on screen.
+        clicked => {
+            if (Tip.text == root.tooltip) { Tip.text = ""; }
+            root.clicked();
+        }
         // Tooltip ABOVE the button via the global Tip (rendered at the
         // window level → never clipped by the strip, including on the 1st row).
         changed has-hover => {
@@ -503,9 +530,14 @@ export component WsIconBtn inherits Rectangle {
 // 6px bar, progress measured in bytes or items, animation in
 // indeterminate mode, and a Cancel or Close button depending on the state.
 export global ProgressToastLayout {
-    public pure function card-height(state: int, has-detail: bool, stack-height: length) -> length {
-        // Reserve room for three cards, their gaps, outer margins and the overflow chip.
-        return state == 4 && has-detail ? min(160px, max(88px, (stack-height - 88px) / 3)) : 88px;
+    public pure function card-height(state: int, has-detail: bool, has-action: bool,
+            stack-height: length) -> length {
+        // Reserve room for three cards, their gaps, outer margins and the overflow
+        // chip. An action row adds its own band, which only an error carrying a
+        // way out ever asks for.
+        return state == 4 && has-detail
+            ? min(160px, max(88px, (stack-height - 88px) / 3)) + (has-action ? 30px : 0px)
+            : 88px;
     }
 }
 
@@ -517,12 +549,18 @@ export component ProgressToast inherits Rectangle {
     in property <string> detail;
     in property <string> percent;
     in property <string> cancel-label;
+    /// Offered only when the operation stopped on something the user can settle
+    /// themselves. Empty leaves the card exactly as it was.
+    in property <string> action-label;
+    in property <bool> has-action: false;
     in property <length> stack-height: 600px;
     callback cancel();
     callback dismiss();
+    callback action();
 
     width: 360px;
-    height: ProgressToastLayout.card-height(root.op-state, root.detail != "", root.stack-height);
+    height: ProgressToastLayout.card-height(root.op-state, root.detail != "", root.has-action,
+        root.stack-height);
     background: Theme.background;
     border-radius: Tokens.radius-overlay;
     border-width: 1px;
@@ -649,6 +687,33 @@ export component ProgressToast inherits Rectangle {
                 }
                 cancel-touch := TouchArea {
                     clicked => { root.cancel(); }
+                }
+            }
+        }
+
+        // A way out the user can take themselves, under the reason that calls
+        // for it. Its width follows the label, which every language words
+        // differently. Only an error carrying one shows this row.
+        if root.op-state == 4 && root.has-action : HorizontalLayout {
+            Rectangle { horizontal-stretch: 1; }
+            Rectangle {
+                height: 24px;
+                border-radius: 5px;
+                border-width: 1px;
+                border-color: Theme.border;
+                background: action-touch.has-hover ? Theme.alternate-background : transparent;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    Text {
+                        text: root.action-label;
+                        font-size: 12px;
+                        color: Theme.foreground.with-alpha(0.85);
+                        vertical-alignment: center;
+                    }
+                }
+                action-touch := TouchArea {
+                    clicked => { root.action(); }
                 }
             }
         }

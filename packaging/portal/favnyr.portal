@@ -1,0 +1,5 @@
+[portal]
+DBusName=org.freedesktop.impl.portal.desktop.favnyr
+Interfaces=org.freedesktop.impl.portal.FileChooser;
+# Selection is controlled by portals.conf, not by a legacy desktop default.
+UseIn=

@@ -69,6 +69,56 @@ export component Button inherits Rectangle {
     action := ActionArea { enabled: root.enabled; focus-on-click: false; activated => { root.clicked(); } }
 }
 
+// One choice among several, drawn like `CheckBox` with a round mark. The
+// group decides what is checked: a click only reports itself.
+export component RadioButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> checked;
+    out property <bool> has-focus: action.has-focus;
+    callback clicked();
+    forward-focus: action;
+    accessible-role: checkbox;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-checked: root.checked;
+    accessible-action-default => { action.activate(); }
+    // Smaller than the square of a check box: a disc filled with the accent
+    // colour carries far more weight at the same diameter, and these answers
+    // sit on consecutive lines of a dialog rather than alone on a row. The
+    // whole row stays clickable, so the mark never has to be a target.
+    min-width: 24px + label.preferred-width;
+    min-height: max(14px, label.preferred-height);
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    Rectangle {
+        x: 0px; y: (parent.height - self.height) / 2; width: 14px; height: 14px;
+        border-radius: 7px; border-width: root.checked ? 0px : 1px;
+        border-color: root.enabled && !action.pressed ? WidgetStyle.strong-border : WidgetStyle.strong-disabled;
+        background: !root.enabled ? (root.checked ? WidgetStyle.accent-disabled : transparent)
+            : action.pressed ? (root.checked ? WidgetStyle.accent.with-alpha(0.8) : WidgetStyle.check-pressed)
+            : action.hovered ? (root.checked ? WidgetStyle.accent.with-alpha(0.9) : WidgetStyle.check-hover)
+            : root.checked ? WidgetStyle.accent : WidgetStyle.check-background;
+        animate background, border-color { duration: 150ms; }
+        if root.checked: Rectangle {
+            x: 4px; y: 4px; width: 6px; height: 6px; border-radius: 3px;
+            background: !root.enabled ? WidgetStyle.accent-disabled-text : WidgetStyle.accent-foreground;
+        }
+    }
+    label := Text {
+        x: 24px; width: max(0px, parent.width - self.x);
+        text: root.text; color: root.enabled ? WidgetStyle.foreground : WidgetStyle.disabled-text;
+        horizontal-alignment: left; vertical-alignment: center;
+        accessible-role: none;
+    }
+    if root.has-focus && root.enabled: WidgetFocus { border-radius: 4px; }
+    action := ActionArea {
+        enabled: root.enabled;
+        focus-on-click: false;
+        activated => { root.clicked(); }
+    }
+}
+
 export component CheckBox inherits Rectangle {
     in property <string> text;
     in property <bool> enabled: true;

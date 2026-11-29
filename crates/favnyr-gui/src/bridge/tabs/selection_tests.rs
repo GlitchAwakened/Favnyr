@@ -89,11 +89,11 @@ fn excluding_a_visible_child_releases_the_group_as_a_unit_but_keeps_other_member
     book.click_group(&id, true, false);
     assert_eq!(selected(&book), [0, 1, 2, 4]);
     assert!(book.group_selected(&id));
-    assert_eq!(book.select_context(1), 4);
+    assert_eq!(book.select_context(1).len(), 4);
     assert!(book.group_selected(&id));
-    assert_eq!(book.select_context(3), 1);
+    assert_eq!(book.select_context(3), [book.tabs[3].id]);
     assert!(!book.group_selected(&id));
-    assert_eq!(selected(&book), [3]);
+    assert_eq!(selected(&book), [4]);
 }
 
 #[test]

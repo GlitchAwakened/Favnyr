@@ -9,8 +9,14 @@ fn main() {
     let build = std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024) // 64 MB: ample margin for the nesting depth
         .spawn(|| {
-            slint_build::compile("src/ui/main_window.slint")
-                .expect("main_window.slint compilation failed");
+            let portal = std::env::var_os("CARGO_FEATURE_XDG_PORTAL_FILECHOOSER_BACKEND").is_some()
+                && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
+            let root = if portal {
+                "src/ui/portal_root.slint"
+            } else {
+                "src/ui/main_window.slint"
+            };
+            slint_build::compile(root).expect("Slint compilation failed");
         })
         .expect("failed to spawn the Slint compilation thread");
     build.join().expect("the Slint compilation thread panicked");

@@ -1,0 +1,67 @@
+import { TooltipOverlay } from "controls.slint";
+import { KeyAdapter, NavKeys, Tip } from "globals.slint";
+import { PreviewPane } from "preview.slint";
+import { Strings } from "strings.slint";
+import { Theme } from "theme.slint";
+import { PreviewMatch, PreviewView } from "types.slint";
+
+export component FloatingPreviewWindow inherits Window {
+    in property <PreviewView> preview;
+    in property <string> interface-font-family;
+    callback dismiss();
+    callback open-file();
+    callback turn-page(int);
+    callback find(string, int, bool) -> PreviewMatch;
+    property <int> find-request;
+    property <int> shown-file: root.preview.file-id;
+    changed shown-file => { Tip.text = ""; }
+
+    title: root.preview.title == "" ? Strings.app-title : root.preview.title;
+    icon: @image-url("../../assets/favnyr.svg");
+    default-font-family: root.interface-font-family;
+    background: Theme.background;
+    preferred-width: 680px;
+    preferred-height: 500px;
+    min-width: 220px;
+    min-height: 160px;
+    forward-focus: keys;
+
+    function handle-key(event: KeyEvent) -> bool {
+        if (event.text == Key.Escape) {
+            root.dismiss();
+            return true;
+        }
+        if (root.preview.state == 2 && event.modifiers.control && !event.modifiers.alt
+            && !event.modifiers.meta && !event.modifiers.shift
+            && (KeyAdapter.normalize-key(event.text) == "F" || event.text == "\u{6}")) {
+            root.find-request += 1;
+            return true;
+        }
+        if (!event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
+            && root.preview.pages > 1 && (event.text == Key.PageUp || event.text == Key.PageDown)) {
+            root.turn-page(event.text == Key.PageUp ? -1 : 1);
+            return true;
+        }
+        return false;
+    }
+
+    keys := FocusScope {
+        key-pressed(event) => { return root.handle-key(event) ? accept : reject; }
+        PreviewPane {
+            preview: root.preview;
+            compact: true;
+            active: keys.has-focus;
+            list-keyboard: keys.has-focus;
+            find-request: root.find-request;
+            take-focus => { keys.focus(); }
+            open-file => { root.open-file(); }
+            turn-page(delta) => { root.turn-page(delta); }
+            app-key(event) => { return root.handle-key(event); }
+            leave => { root.dismiss(); }
+            find(query, from, forward) => { return root.find(query, from, forward); }
+        }
+    }
+    TooltipOverlay { available-width: root.width; available-height: root.height; }
+}
+
+export { KeyAdapter, NavKeys, Strings, Theme }

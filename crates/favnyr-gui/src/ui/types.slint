@@ -33,6 +33,8 @@ export struct TabInfo {
     pad-trail: length,
     // Full path shown in the tooltip on hover.
     path: string,
+    // The tab previews a file rather than listing a folder.
+    preview: bool,
 }
 
 export struct TabBarState {
@@ -45,6 +47,56 @@ export struct TabBarState {
     group-index: int,
     group-name: string,
     group-collapsed: bool,
+    // The active tab shows a file read-only instead of a listing.
+    preview: bool,
+}
+
+// What a preview tab shows. Kept in a model of its own, parallel to the
+// views, so replacing a rendered image never rewrites a `PanelView` and the
+// row repeater that reads it.
+export struct PreviewView {
+    // Name of the previewed file.
+    title: string,
+    // Stands for the file's path: another value is another file, started
+    // afresh (top, no zoom, no selection), even under the same name.
+    file-id: int,
+    // 0 loading · 1 image · 2 text · 3 nothing to show (see `message`) ·
+    // 4 the followed selection has nothing to preview (see `blank-detail`).
+    state: int,
+    // What that selection is: a folder's name, how many items, or nothing.
+    blank-detail: string,
+    image: image,
+    text: string,
+    // Why there is nothing to show, already translated.
+    message: string,
+    // Page shown, counted from 0, and pages of a document (0 when unknown
+    // or not a document).
+    page: int,
+    pages: int,
+    // Width of the picture in the file's own pixels, when known, which a
+    // zoom percentage is measured against.
+    pixel-width: int,
+    // Lines of the text shown.
+    lines: int,
+    // Place of the file, from 1, among the files of the listing the
+    // preview was opened from, and how many they are; 0 without a list.
+    sibling: int,
+    siblings: int,
+    // Another file or page is being read; what is shown stays meanwhile.
+    busy: bool,
+}
+
+// A match of a search in the text of a preview. Offsets count bytes of the
+// text, as a text field's selection does; `index` counts from 1 and is 0
+// when nothing matches. `line` and `column` count from 0, the column in
+// characters, to bring the match into view.
+export struct PreviewMatch {
+    start: int,
+    end: int,
+    index: int,
+    count: int,
+    line: int,
+    column: int,
 }
 
 export struct TabDropGap { index: int, position: length, group-id: string, group-name: string }
@@ -67,6 +119,7 @@ export struct WorkspaceEntry {
     is-current: bool, // currently loaded workspace (accent rail + semibold name)
     is-dirty: bool,   // current + unsaved changes (dot + amber pill)
     slot: int,        // keyboard slot 1..9 that loads it; 0 = none
+    pinned: bool,
     // Name of the theme it imposes while loaded, already localized and capped
     // in length, empty when it follows the global theme. A name rather than a
     // colour: resolved colours are never carried by item models, and a theme
@@ -76,6 +129,13 @@ export struct WorkspaceEntry {
     // and what survives the list being sorted again. The displayed name above
     // cannot serve: two files may carry the same name once shortened.
     theme-id: string,
+}
+
+export struct QuicklaunchEntry {
+    id: string,
+    name: string,
+    slot: int,
+    tooltip: string,
 }
 
 // A location in the "Places" sidebar. `kind`: 0=folder,
@@ -105,10 +165,47 @@ export struct SidebarPlace {
     space-text-short: string,
     // One-line breakdown for the hover hint, where each figure is named.
     space-hint: string,
+    // Folder tree under a place. `root` is the path of the place this row
+    // belongs to, its own path for the place itself and "" for a row that
+    // cannot unfold; `depth` is 0 for a place and grows with each level.
+    root: string,
+    depth: int,
+    // The chevron is shown while the folder may hold subfolders, and
+    // disappears once a listing found none.
+    expandable: bool,
+    expanded: bool,
+    // A listing of this folder is on its way.
+    loading: bool,
+}
+
+// One line of the terminal list in the settings: the choices of its own drop
+// down, which leaves out the terminals other lines already hold, and the one
+// selected. The first line is the default terminal.
+export struct TerminalLine {
+    labels: [string],
+    index: int,
+}
+
+// A further terminal offered by the context menus, beside the default one.
+// `program` is what launches it, as the settings hold it.
+export struct TerminalMenuEntry {
+    label: string,
+    program: string,
+}
+
+// An entry the user hid from a sidebar section, as its restore list shows it.
+// `path` is the key the entry was hidden under. A place that is still there
+// lends its live `label` and `kind`; an absent one keeps the name saved when
+// it was hidden.
+export struct SidebarHiddenEntry {
+    path: string,
+    label: string,
+    kind: int,
+    present: bool,
 }
 
 // An "opener" (Open with) on the GUI side: id + label + availability
-// (program not found → greyed out). `default-exts` shown in settings.
+// (program not found → greyed out).
 export struct OpenerItem {
     id: string,
     label: string,
@@ -193,6 +290,8 @@ export struct MenuShortcuts {
     copy: string,
     cut: string,
     paste: string,
+    copy-path: string,
+    copy-name: string,
     rename: string,
     delete: string,
     properties: string,
@@ -204,6 +303,9 @@ export struct MenuShortcuts {
     tab-reopen-closed: string,
     open-settings: string,
     open-workspaces: string,
+    manual-order: string,
+    preview: string,
+    workspace-preview: string,
 }
 
 // Keyboard shortcuts. A "cap" = a displayed key: `kind` 0 = text
@@ -279,6 +381,28 @@ export struct FileRow {
     // virtualized window: neither one participates in operations.
     model-index: int,
     rendered: bool,
+    // Section of the listing this row falls into, as an index into the view's
+    // `sections`; -1 in a flat listing. Written once at listing time.
+    section: int,
+}
+
+// Header of a section of the listing. `top` is the band the header occupies
+// above its first row, in the content coordinates of `FileRow.visual-y`; a
+// collapsed section keeps its header and shows no rows.
+export struct SectionRow {
+    index: int,
+    title: string,
+    count: int,
+    top: length,
+    collapsed: bool,
+    // Rows of this section currently shown, as a half-open range of the
+    // view's rows, and the top of its first cell row in the grid. A grid
+    // places a row at the lattice position `model-index - first`, moved down
+    // to `grid-top`; a resize therefore rewrites these few headers, never
+    // the rows.
+    first: int,
+    end: int,
+    grid-top: length,
 }
 
 // Where a view sits, as fractions [0,1] of the container (the flattened
@@ -382,6 +506,17 @@ export struct PanelView {
     show-hidden: bool,
     // Grouping by type: code "folders" / "colored" / "files" / "mixed".
     group-mode: string,
+    // Sections of the listing, in order; empty when it is flat. A model of
+    // its own so a collapse never rewrites this view.
+    sections: [SectionRow],
+    // Sections currently expanded, which decides between collapsing and
+    // expanding them all.
+    sections-open: int,
+    // Criterion the listing is split by: "none", "name", "kind", "extension",
+    // "size", "modified" or "created", and the two options of the split.
+    group-by: string,
+    group-single-open: bool,
+    group-folders-apart: bool,
     // Explicit per-tab order. When active, sorting, grouping and filters are
     // suspended until the mode is disabled.
     manual-order: bool,
@@ -443,6 +578,10 @@ export struct OpProgress {
     title: string,                  // e.g. "Copying…"
     detail: string,                 // e.g. "12.3 MB / 80.0 MB"
     percent: string,                // e.g. "42 %" (empty while indeterminate)
+    // Folder a terminal should open in to finish the job by hand, empty when
+    // there is nothing to offer. Set only when an operation stopped on a
+    // refused permission, which the application never works around itself.
+    fix-dir: string,
 }
 
 // One line of the properties panel. Both halves arrive ready to show: the

@@ -20,6 +20,11 @@
 //! for comparison" entry, etc., whereas the same program's background menu may
 //! offer nothing more than a single "browse this path" entry.
 //!
+//! A drive root is the exception and gets its background menu, as Explorer
+//! does. As an item, the Shell files it under drives rather than file
+//! folders, so every command a program registers for folders alone is
+//! missing from it, editors and version control clients among them.
+//!
 //! FILTERING: canonical verbs already covered by Favnyr (open, copy,
 //! delete, properties, sendto…) are discarded (`VERB_BLOCKLIST`) — we only
 //! keep the "special" entries from third-party programs. EXTENDED verbs
@@ -45,13 +50,15 @@ mod imp {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
 
-    use anyhow::Result;
+    use anyhow::{Context, Result};
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
-        BHID_SFUIObject, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, GCS_VERBW, IContextMenu,
-        IContextMenu2, IShellItemArray, SHCreateShellItemArrayFromIDLists, SHParseDisplayName,
+        BHID_SFObject, BHID_SFUIObject, CMF_SYNCCASCADEMENU, CMINVOKECOMMANDINFO,
+        CMINVOKECOMMANDINFOEX, GCS_VERBW, IContextMenu, IContextMenu2, IShellFolder, IShellItem,
+        IShellItemArray, SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists,
+        SHParseDisplayName,
     };
     use windows::core::{Interface, PCSTR, PCWSTR, PSTR, PWSTR};
 
@@ -219,21 +226,95 @@ mod imp {
     /// for the dead zone) and returns the session + the filtered entries.
     /// `None` = nothing to show (COM failure, no entries left after
     /// filtering…).
+    /// `disabled` holds the labels of the first-level entries the user turned
+    /// off in the settings. They are skipped before a submenu is opened, since
+    /// filling one can take seconds that a hidden entry must not cost.
     pub fn build_for_paths(
         paths: &[PathBuf],
         work_dir: &Path,
+        disabled: &[String],
     ) -> Option<(ShellMenuSession, Vec<ShellEntry>)> {
         if paths.is_empty() {
             return None;
         }
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let icm = match paths {
+                // A view lists the contents of a folder and never a drive, so
+                // a drive root only arrives here as the empty area of its own
+                // view.
+                [root] if is_drive_root(root) => {
+                    match background_menu(&wide(&root.to_string_lossy()), owner_window()) {
+                        Ok(icm) => icm,
+                        Err(error) => {
+                            tracing::warn!(error = %format!("{error:#}"), path = %root.display(),
+                                "shell menu: no background menu for this drive root");
+                            return None;
+                        }
+                    }
+                }
+                _ => item_menu(paths)?,
+            };
+            let hmenu = match CreatePopupMenu() {
+                Ok(hmenu) => hmenu,
+                Err(error) => {
+                    tracing::warn!(%error, "shell menu: no native menu available");
+                    return None;
+                }
+            };
+            // Built synchronously: without this flag, some commands that
+            // Explorer shows never reach the native menu, an editor's "open
+            // with" entry for one. The walk below already opens the submenus
+            // it shows on the spot.
+            let filled = icm.QueryContextMenu(hmenu, 0, ID_FIRST, ID_LAST, CMF_SYNCCASCADEMENU);
+            if filled.is_err() {
+                tracing::warn!(result = ?filled, "shell menu: the menu object filled nothing in");
+                let _ = DestroyMenu(hmenu);
+                return None;
+            }
+            // IContextMenu2 (if supported): fills the dynamic submenus.
+            let icm2: Option<IContextMenu2> = icm.cast().ok();
+            // WM_INITMENUPOPUP on the ROOT menu too: some handlers only set
+            // their dynamic bitmaps/items at this point.
+            if let Some(icm2) = &icm2 {
+                let _ = icm2.HandleMenuMsg(WM_INITMENUPOPUP, WPARAM(hmenu.0 as usize), LPARAM(0));
+            }
+            let out = walk(hmenu, 0, &icm, &icm2, disabled);
+            if out.is_empty() {
+                // The expected outcome on a plain target: the Shell offered
+                // only the verbs Favnyr covers itself. Logged all the same, at
+                // a level that costs nothing, to tell this apart from the
+                // failures above when a report says the entries never show.
+                tracing::debug!(
+                    count = paths.len(),
+                    "shell menu: nothing left after filtering the Shell's own verbs"
+                );
+                let _ = DestroyMenu(hmenu);
+                return None;
+            }
+            let dir = wide(&work_dir.to_string_lossy());
+            Some((ShellMenuSession { icm, hmenu, dir }, out))
+        }
+    }
+
+    /// The composite menu of `paths` as items: static registry verbs and
+    /// every registered COM extension.
+    unsafe fn item_menu(paths: &[PathBuf]) -> Option<IContextMenu> {
+        unsafe {
             // Paths → PIDLs → IShellItemArray (copies the PIDLs → freed here).
+            // Each step that can fail says so in the log: the whole menu
+            // disappearing on a volume the Shell handles its own way, a
+            // container mounted by an encryption tool for instance, is
+            // otherwise indistinguishable from a target that simply has no
+            // third-party entry to offer.
             let mut pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(paths.len());
             for p in paths {
                 let w = wide(&p.to_string_lossy());
                 let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-                if SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, None).is_err() {
+                if let Err(error) = SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, None)
+                {
+                    tracing::warn!(%error, path = %p.display(),
+                        "shell menu: the Shell does not name this path");
                     for &q in &pidls {
                         CoTaskMemFree(Some(q as *const core::ffi::c_void));
                     }
@@ -245,32 +326,54 @@ mod imp {
             for &q in &pidls {
                 CoTaskMemFree(Some(q as *const core::ffi::c_void));
             }
-            let array = array.ok()?;
-            // The COMPOSITE menu object (static verbs + COM extensions).
-            let icm: IContextMenu = array.BindToHandler(None, &BHID_SFUIObject).ok()?;
-            let hmenu = CreatePopupMenu().ok()?;
-            if icm
-                .QueryContextMenu(hmenu, 0, ID_FIRST, ID_LAST, 0 /* CMF_NORMAL */)
-                .is_err()
-            {
-                let _ = DestroyMenu(hmenu);
-                return None;
+            let array = match array {
+                Ok(array) => array,
+                Err(error) => {
+                    tracing::warn!(%error, count = paths.len(),
+                        "shell menu: no item array for these targets");
+                    return None;
+                }
+            };
+            match array.BindToHandler(None, &BHID_SFUIObject) {
+                Ok(icm) => Some(icm),
+                Err(error) => {
+                    tracing::warn!(%error, "shell menu: no menu object for these targets");
+                    None
+                }
             }
-            // IContextMenu2 (if supported): fills the dynamic submenus.
-            let icm2: Option<IContextMenu2> = icm.cast().ok();
-            // WM_INITMENUPOPUP on the ROOT menu too: some handlers only set
-            // their dynamic bitmaps/items at this point.
-            if let Some(icm2) = &icm2 {
-                let _ = icm2.HandleMenuMsg(WM_INITMENUPOPUP, WPARAM(hmenu.0 as usize), LPARAM(0));
-            }
-            let out = walk(hmenu, 0, &icm, &icm2);
-            if out.is_empty() {
-                let _ = DestroyMenu(hmenu);
-                return None;
-            }
-            let dir = wide(&work_dir.to_string_lossy());
-            Some((ShellMenuSession { icm, hmenu, dir }, out))
         }
+    }
+
+    /// The menu Explorer shows on a right-click in the empty area of `dir`,
+    /// a wide, NUL-terminated folder path.
+    pub(super) unsafe fn background_menu(dir: &[u16], owner: HWND) -> Result<IContextMenu> {
+        unsafe {
+            let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(dir.as_ptr()), None)
+                .context("opening the folder shell item")?;
+            let folder: IShellFolder = item
+                .BindToHandler(None, &BHID_SFObject)
+                .context("binding the folder shell folder")?;
+            folder
+                .CreateViewObject(owner)
+                .context("creating the folder background menu")
+        }
+    }
+
+    /// Favnyr's main window, which owns what the Shell puts on screen while
+    /// building a menu. No window yet leaves the menu without an owner.
+    pub(super) fn owner_window() -> HWND {
+        crate::winmsg::self_hwnd()
+            .map_or(HWND::default(), |raw| HWND(raw as *mut core::ffi::c_void))
+    }
+
+    /// A drive root such as `C:\`, with or without the verbatim prefix.
+    fn is_drive_root(path: &Path) -> bool {
+        use std::path::{Component, Prefix};
+        let mut parts = path.components();
+        matches!(parts.next(), Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+            && matches!(parts.next(), Some(Component::RootDir))
+            && parts.next().is_none()
     }
 
     /// Walks `hmenu` and returns the (1-level) TREE of entries: cascades →
@@ -282,8 +385,9 @@ mod imp {
         depth: u8,
         icm: &IContextMenu,
         icm2: &Option<IContextMenu2>,
+        disabled: &[String],
     ) -> Vec<ShellEntry> {
-        unsafe { walk_menu(hmenu, depth, icm, icm2, false) }
+        unsafe { walk_menu(hmenu, depth, icm, icm2, false, disabled) }
     }
 
     pub(super) unsafe fn walk_documents(
@@ -291,7 +395,7 @@ mod imp {
         icm: &IContextMenu,
         icm2: &Option<IContextMenu2>,
     ) -> Vec<ShellEntry> {
-        unsafe { walk_menu(hmenu, 0, icm, icm2, true) }
+        unsafe { walk_menu(hmenu, 0, icm, icm2, true, &[]) }
     }
 
     unsafe fn walk_menu(
@@ -300,6 +404,7 @@ mod imp {
         icm: &IContextMenu,
         icm2: &Option<IContextMenu2>,
         documents: bool,
+        disabled: &[String],
     ) -> Vec<ShellEntry> {
         unsafe {
             let mut out = Vec::new();
@@ -352,7 +457,12 @@ mod imp {
                     .replace('\u{1}', "&");
                 // Discarded by LABEL — applies to both leaves AND cascades (e.g.
                 // the "Open with" cascade, which the verb filter can't see).
-                if !documents && label_blocklisted(&label) {
+                // Entries the user turned off go too, before a submenu of
+                // theirs is opened: the settings list them by first-level
+                // label only.
+                if !documents
+                    && (label_blocklisted(&label) || (depth == 0 && disabled.contains(&label)))
+                {
                     continue;
                 }
                 let icon = stable_menu_icon(&label, menu_item_bitmap_rgba(&mii));
@@ -362,6 +472,15 @@ mod imp {
                     if documents || depth >= MAX_DEPTH {
                         continue;
                     }
+                    // A cascade can carry a canonical verb too, such as the
+                    // New submenu of a background menu, which Favnyr offers
+                    // on its own.
+                    if (ID_FIRST..=ID_LAST).contains(&mii.wID)
+                        && VERB_BLOCKLIST
+                            .contains(&canonical_verb(icm, mii.wID - ID_FIRST).as_str())
+                    {
+                        continue;
+                    }
                     if let Some(icm2) = icm2 {
                         let _ = icm2.HandleMenuMsg(
                             WM_INITMENUPOPUP,
@@ -369,7 +488,7 @@ mod imp {
                             LPARAM(i as isize),
                         );
                     }
-                    let children = walk(mii.hSubMenu, depth + 1, icm, icm2);
+                    let children = walk(mii.hSubMenu, depth + 1, icm, icm2, disabled);
                     // Empty cascade after filtering → nothing to show.
                     if !children.is_empty() {
                         out.push(ShellEntry {
@@ -530,8 +649,20 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::{
-            MENU_ICON_CACHE, is_menu_bitmap_sentinel, label_blocklisted, stable_menu_icon,
+            MENU_ICON_CACHE, is_drive_root, is_menu_bitmap_sentinel, label_blocklisted,
+            stable_menu_icon,
         };
+        use std::path::Path;
+
+        #[test]
+        fn only_a_whole_drive_root_takes_the_background_menu() {
+            for root in [r"Q:\", r"q:\", r"\\?\Q:\"] {
+                assert!(is_drive_root(Path::new(root)), "{root}");
+            }
+            for other in [r"Q:", r"Q:\folder01", r"\\server01\share01\", r"\folder01"] {
+                assert!(!is_drive_root(Path::new(other)), "{other}");
+            }
+        }
 
         #[test]
         fn label_filter_matches_variants_but_not_specifics() {
@@ -591,6 +722,7 @@ mod imp {
     pub fn build_for_paths(
         _paths: &[PathBuf],
         _work_dir: &Path,
+        _disabled: &[String],
     ) -> Option<(ShellMenuSession, Vec<ShellEntry>)> {
         None
     }

@@ -142,6 +142,25 @@ fn sidebar_section_order_is_default(order: &[SidebarSection; SidebarSection::COU
     *order == SidebarSection::DEFAULT_ORDER
 }
 
+/// Display identity and geometry at the time a normal window was closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowMonitor {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// OS-logical offsets from the display origin, independent of the UI zoom.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowPosition {
+    pub x: i32,
+    pub y: i32,
+    pub monitor: WindowMonitor,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -152,6 +171,10 @@ pub struct Config {
     pub theme_id: Option<String>,
     pub window_width: u32,
     pub window_height: u32,
+    pub restore_window_position: bool,
+    pub restore_window_monitor: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_position: Option<WindowPosition>,
     /// Asks for confirmation before permanent deletion (bypassing the trash).
     pub confirm_permanent_delete: bool,
     /// Panel open in the left column: 0 = collapsed, 1 = Places,
@@ -172,6 +195,12 @@ pub struct Config {
     /// a later OS-side location change naturally supersedes stale entries.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub sidebar_shortcut_redirects: std::collections::BTreeMap<String, String>,
+    /// Entries hidden from the Drives, Shortcuts and Network sections.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::sidebar_hidden::SidebarHiddenPlaces::is_empty"
+    )]
+    pub sidebar_hidden_places: crate::sidebar_hidden::SidebarHiddenPlaces,
     /// Default columns — applied on 1st launch and on "Reset".
     #[serde(default = "crate::columns::default_columns")]
     pub default_columns: Vec<crate::columns::ColumnSpec>,
@@ -196,6 +225,12 @@ pub struct Config {
     /// rarely being on the `PATH`.
     #[serde(default)]
     pub terminal: String,
+    /// Further terminals offered beside the default one, each written like
+    /// `terminal` but never empty. A separate key keeps `terminal` meaning the
+    /// default, so a file written by an earlier version reads unchanged and an
+    /// earlier version still finds its terminal in a newer file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_terminals: Vec<String>,
     /// Whether the one-off hint about `letter_shortcut_layout` was shown.
     ///
     /// The hint appears when a letter shortcut goes unanswered on a non-Latin
@@ -262,13 +297,34 @@ pub struct Config {
     /// Shows the result path when hovering an item in subfolder search.
     #[serde(default = "default_true")]
     pub search_path_tooltip: bool,
+    /// A double-click on an empty part of a view, outside its left gutter,
+    /// runs `empty_double_click_action`. Off by default: that part of a view
+    /// did nothing before the gesture existed, and an action nobody asked for
+    /// would surprise whoever double-clicks there out of habit.
+    #[serde(default)]
+    pub empty_double_click: bool,
+    /// Keyboard action id run by that double-click, one of
+    /// `shortcuts::DOUBLE_CLICK_ACTIONS`. Kept while the gesture is off.
+    #[serde(default = "default_empty_double_click_action")]
+    pub empty_double_click_action: String,
+    /// Same pair for the left gutter of a view, which selected everything
+    /// before the action could be chosen and still does by default.
+    #[serde(default = "default_true")]
+    pub gutter_double_click: bool,
+    #[serde(default = "default_gutter_double_click_action")]
+    pub gutter_double_click_action: String,
+    /// Dropping dragged items between two others reorders them in any folder
+    /// and puts that folder in manual order at that moment. Off by default:
+    /// a folder is then reordered only once its manual order was turned on.
+    #[serde(default)]
+    pub reorder_enables_manual_order: bool,
     /// Legacy manual-load preference. Used only when migrating older configs.
     #[serde(default, skip_serializing, rename = "warn_unsaved_workspace")]
     pub legacy_warn_unsaved_workspace: Option<bool>,
     /// Policy for loading or starting a workspace from the panel.
     #[serde(default)]
     pub workspace_panel_save: Option<WorkspaceLoadPolicy>,
-    /// Independent policy for numbered workspace shortcuts.
+    /// Independent policy for numbered shortcuts and pinned workspace buttons.
     #[serde(default)]
     pub workspace_shortcut_save: WorkspaceLoadPolicy,
     /// In Preview mode, keeps the enlarged row height only for types
@@ -330,6 +386,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_empty_double_click_action() -> String {
+    crate::shortcuts::EMPTY_AREA_DOUBLE_CLICK_DEFAULT.to_string()
+}
+
+fn default_gutter_double_click_action() -> String {
+    crate::shortcuts::GUTTER_DOUBLE_CLICK_DEFAULT.to_string()
+}
+
 /// Default logical width of the sidebar (px).
 pub const DEFAULT_SIDEBAR_WIDTH: u32 = 210;
 
@@ -346,14 +410,19 @@ impl Default for Config {
             theme_id: None,
             window_width: DEFAULT_WINDOW_WIDTH,
             window_height: DEFAULT_WINDOW_HEIGHT,
+            restore_window_position: false,
+            restore_window_monitor: false,
+            window_position: None,
             confirm_permanent_delete: true,
             left_panel: default_left_panel(),
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             sidebar_section_order: SidebarSection::DEFAULT_ORDER,
             sidebar_shortcut_redirects: std::collections::BTreeMap::new(),
+            sidebar_hidden_places: Default::default(),
             default_columns: crate::columns::default_columns(),
             shortcut_overrides: std::collections::BTreeMap::new(),
             terminal: String::new(),
+            extra_terminals: Vec::new(),
             letter_shortcut_layout: String::new(),
             letter_layout_notice_seen: false,
             recursive_mtime_depth: 0,
@@ -369,6 +438,11 @@ impl Default for Config {
             tab_path_tooltip: true,
             grid_name_tooltip: true,
             search_path_tooltip: true,
+            empty_double_click: false,
+            empty_double_click_action: default_empty_double_click_action(),
+            gutter_double_click: true,
+            gutter_double_click_action: default_gutter_double_click_action(),
+            reorder_enables_manual_order: false,
             legacy_warn_unsaved_workspace: None,
             workspace_panel_save: Some(WorkspaceLoadPolicy::Ask),
             workspace_shortcut_save: WorkspaceLoadPolicy::Ask,
@@ -439,6 +513,15 @@ impl Config {
         self.view_item_spacing = self
             .view_item_spacing
             .clamp(MIN_VIEW_ITEM_SPACING, MAX_VIEW_ITEM_SPACING);
+        // An action no longer offered for a double-click, or mistyped by
+        // hand, falls back to the default instead of doing nothing.
+        let offered = |id: &str| crate::shortcuts::DOUBLE_CLICK_ACTIONS.contains(&id);
+        if !offered(&self.empty_double_click_action) {
+            self.empty_double_click_action = default_empty_double_click_action();
+        }
+        if !offered(&self.gutter_double_click_action) {
+            self.gutter_double_click_action = default_gutter_double_click_action();
+        }
         self
     }
 
@@ -457,6 +540,34 @@ impl Config {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn window_placement_is_opt_in_and_old_configs_keep_their_dimensions() {
+        let mut config: Config =
+            toml::from_str("window_width = 1200\nwindow_height = 800").unwrap();
+        assert!(!config.restore_window_position);
+        assert!(!config.restore_window_monitor);
+        assert!(config.window_position.is_none());
+        assert_eq!((config.window_width, config.window_height), (1200, 800));
+        config.restore_window_position = true;
+        config.restore_window_monitor = true;
+        config.window_position = Some(WindowPosition {
+            x: 80,
+            y: 60,
+            monitor: WindowMonitor {
+                name: Some("Display01".into()),
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        });
+        let restored: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert!(restored.restore_window_position);
+        assert!(restored.restore_window_monitor);
+        assert_eq!(restored.window_position, config.window_position);
+        assert_eq!((restored.window_width, restored.window_height), (1200, 800));
+    }
 
     #[test]
     fn extended_theme_keeps_legacy_fallback_and_survives_unrelated_edits() {
@@ -677,6 +788,31 @@ mod tests {
     }
 
     #[test]
+    fn extra_terminals_are_optional_and_leave_the_default_key_alone() {
+        // An earlier file has no further terminal, and a single one writes
+        // nothing new.
+        let old: Config = toml::from_str("terminal = \"my_terminal\"").unwrap();
+        assert!(old.extra_terminals.is_empty());
+        assert!(!toml::to_string(&old).unwrap().contains("extra_terminals"));
+
+        let config = Config {
+            terminal: "my_terminal".into(),
+            extra_terminals: vec!["term02".into(), "/opt/folder01/term03".into()],
+            ..Config::default()
+        };
+        let text = toml::to_string(&config).unwrap();
+        let restored: Config = toml::from_str(&text).unwrap();
+        assert_eq!(restored.terminal, "my_terminal");
+        assert_eq!(restored.extra_terminals, config.extra_terminals);
+        // What an earlier version reads: the default under its usual key.
+        let earlier: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(
+            earlier.get("terminal").and_then(toml::Value::as_str),
+            Some("my_terminal")
+        );
+    }
+
+    #[test]
     fn an_unknown_layout_costs_only_that_setting() {
         // Hand-edited, or written by a later version that knows more
         // layouts. The rest of the file must still load.
@@ -803,6 +939,32 @@ mod tests {
     }
 
     #[test]
+    fn double_click_gestures_keep_their_defaults_and_only_offered_actions() {
+        let legacy: Config = toml::from_str("window_width = 1200").unwrap();
+        // Reordering by drag stays reserved to folders already in manual order.
+        assert!(!legacy.reorder_enables_manual_order);
+        assert!(!Config::default().reorder_enables_manual_order);
+        // The gutter kept its historical action; the empty area had none, so it
+        // stays quiet until the gesture is asked for.
+        assert!(!legacy.empty_double_click);
+        assert!(!Config::default().empty_double_click);
+        assert!(legacy.gutter_double_click);
+        assert_eq!(legacy.empty_double_click_action, "nav-parent");
+        assert_eq!(legacy.gutter_double_click_action, "select-all");
+
+        let chosen: Config = toml::from_str(
+            "empty_double_click = true\n\
+             empty_double_click_action = \"refresh\"\n\
+             gutter_double_click_action = \"rename\"",
+        )
+        .unwrap();
+        let chosen = chosen.sanitized();
+        assert!(chosen.empty_double_click);
+        assert_eq!(chosen.empty_double_click_action, "refresh");
+        assert_eq!(chosen.gutter_double_click_action, "select-all");
+    }
+
+    #[test]
     fn sidebar_shortcut_redirects_are_optional_and_persistent() {
         let legacy: Config = toml::from_str("language = \"en\"\ntheme = \"dark\"").unwrap();
         assert!(legacy.sidebar_shortcut_redirects.is_empty());
@@ -820,6 +982,23 @@ mod tests {
                 .map(String::as_str),
             Some("root/directory_b")
         );
+    }
+
+    #[test]
+    fn sidebar_hidden_places_are_optional_and_persistent() {
+        let default = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(!default.contains("sidebar_hidden_places"));
+
+        let mut config = Config::default();
+        config.sidebar_hidden_places.hide(
+            SidebarSection::Drives,
+            Path::new("root/directory_a"),
+            "directory_a",
+        );
+        let serialized = toml::to_string_pretty(&config).unwrap();
+        let restored: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(restored.sidebar_hidden_places, config.sidebar_hidden_places);
+        assert!(restored.sidebar_hidden_places.shortcuts.is_empty());
     }
 
     #[test]

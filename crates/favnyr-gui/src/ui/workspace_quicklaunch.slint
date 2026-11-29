@@ -1,0 +1,383 @@
+import { Button, CheckBox, ScrollView } from "widgets.slint";
+import { ActionArea } from "widgets/buttons.slint";
+import { DeferredLineEditFocus } from "controls.slint";
+import { QuicklaunchEntry } from "types.slint";
+import { Strings } from "strings.slint";
+import { Theme, Tokens } from "theme.slint";
+import { Dismiss, Tip } from "globals.slint";
+
+component QuicklaunchChoice inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked: false;
+    in property <bool> enabled: true;
+    in property <bool> keyboard-focus: false;
+    out property <bool> has-focus: action.has-focus;
+    callback chosen();
+    forward-focus: action;
+    height: 26px;
+    preferred-width: label.preferred-width + 16px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: root.keyboard-focus || action.has-focus ? Theme.foreground
+        : root.checked ? Theme.accent-background.with-alpha(0.6)
+        : Theme.border;
+    background: root.checked ? Theme.accent-background.with-alpha(0.16)
+        : action.hovered ? Theme.alternate-background : Theme.surface;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.chosen(); } }
+    label := Text {
+        x: 6px; y: 0px; width: root.width - 12px; height: root.height;
+        text: root.text; color: Theme.foreground; font-size: 11px;
+        overflow: elide;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+    action := ActionArea {
+        enabled: root.enabled; focus-on-click: false;
+        activated => { root.chosen(); }
+    }
+}
+
+export component WorkspaceQuicklaunchEditor inherits FocusScope {
+    in property <string> workspace-id;
+    in property <int> initial-slot;
+    in property <bool> initial-pin;
+    in property <[string]> taken;
+    in property <[string]> owners;
+    in property <string> error;
+    in property <bool> busy;
+    changed busy => {
+        // Back on Apply only while this popup still holds focus: a successful
+        // write closes it in the same turn, and its owner may already have
+        // taken focus back, which a button about to disappear must not steal.
+        if root.busy { root.focus(); } else if root.has-focus { confirm.focus(); }
+        root.reveal-pending = true;
+    }
+    in property <length> available-height;
+    in-out property <int> slot: root.initial-slot;
+    in-out property <bool> pinned: root.initial-pin;
+    property <int> focused-slot: root.initial-slot > 0 ? root.initial-slot : 1;
+    callback apply(int, bool);
+    callback cancel();
+    property <bool> reveal-pending: false;
+    changed height => { root.reveal-pending = true; }
+    function reveal(y: length, height: length) {
+        let top = y - scroll.absolute-position.y - scroll.content-y;
+        if top < -scroll.content-y { scroll.content-y = -top; }
+        else if top + height > -scroll.content-y + scroll.height {
+            scroll.content-y = scroll.height - top - height;
+        }
+        scroll.content-y = scroll.content-y.clamp(-max(0px, scroll.content-height - scroll.height), 0px);
+    }
+    Timer {
+        interval: 1ms; running: root.reveal-pending;
+        triggered => {
+            root.reveal-pending = false;
+            if grid.has-focus { root.reveal(grid.absolute-position.y, grid.height); }
+            else if none.has-focus { root.reveal(none.absolute-position.y, none.height); }
+            else if pin.has-focus { root.reveal(pin.absolute-position.y, pin.height); }
+            else if confirm.has-focus { root.reveal(confirm.absolute-position.y, confirm.height); }
+        }
+    }
+    public function focus-start() {
+        if root.initial-slot > 0 { grid.focus(); } else { none.focus(); }
+        root.reveal-pending = true;
+    }
+    width: max(158px, pin.min-width + 30px, none.preferred-width + 30px);
+    height: min(root.available-height, content.preferred-height + 16px);
+
+    function choose(value: int) {
+        if !root.busy {
+            if Tip.text == Strings.ws-quicklaunch-requires-number { Tip.text = ""; }
+            root.slot = value;
+            if value == 0 { root.pinned = false; }
+        }
+    }
+    function handle-key(event: KeyEvent) -> bool {
+        if event.text == Key.Escape {
+            if !root.busy { root.cancel(); }
+            return true;
+        }
+        if root.busy { return true; }
+        if event.text == Key.Tab || event.text == Key.Backtab {
+            let back = event.modifiers.shift || event.text == Key.Backtab;
+            if back {
+                if grid.has-focus { confirm.focus(); }
+                else if none.has-focus { grid.focus(); }
+                else if pin.has-focus { none.focus(); }
+                else if root.slot > 0 { pin.focus(); }
+                else { none.focus(); }
+            } else {
+                if grid.has-focus { none.focus(); }
+                else if none.has-focus && root.slot > 0 { pin.focus(); }
+                else if none.has-focus || pin.has-focus { confirm.focus(); }
+                else { grid.focus(); }
+            }
+            root.reveal-pending = true;
+            return true;
+        }
+        // Editing this popup must not dispatch workspace shortcuts behind it.
+        if event.modifiers.control || event.modifiers.alt || event.modifiers.meta { return true; }
+        if event.text >= "1" && event.text <= "9" {
+            root.focused-slot = event.text.to-float();
+            root.choose(root.focused-slot);
+            grid.focus();
+            root.reveal-pending = true;
+            return true;
+        }
+        if grid.has-focus {
+            if event.text == Key.LeftArrow || event.text == Key.RightArrow {
+                root.focused-slot = mod(root.focused-slot - 1 + (event.text == Key.RightArrow ? 1 : 8), 9) + 1;
+                return true;
+            }
+            if event.text == Key.UpArrow || event.text == Key.DownArrow {
+                root.focused-slot = mod(root.focused-slot - 1 + (event.text == Key.DownArrow ? 3 : 6), 9) + 1;
+                return true;
+            }
+            if event.text == Key.Return || event.text == Key.Space {
+                root.choose(root.focused-slot);
+                return true;
+            }
+        }
+        return false;
+    }
+    key-pressed(event) => { root.handle-key(event) ? accept : reject }
+    DeferredLineEditFocus {
+        armed: true;
+        blocked: root.busy;
+        apply-focus => { root.focus-start(); }
+    }
+    Rectangle {
+        background: Theme.background;
+        border-radius: Tokens.radius-overlay;
+        border-width: 1px; border-color: Theme.border;
+        drop-shadow-blur: 18px;
+        drop-shadow-color: Theme.shadow.with-alpha(0.25);
+        drop-shadow-offset-y: 4px;
+        TouchArea { }
+        scroll := ScrollView {
+            x: 8px; y: 8px;
+            width: parent.width - 16px; height: parent.height - 16px;
+            horizontal-scrollbar-policy: always-off;
+            content-width: self.width;
+            content-height: content.preferred-height;
+            property <length> limit: max(0px, self.content-height - self.visible-height);
+            changed limit => { self.content-y = self.content-y.clamp(-self.limit, 0px); }
+            content := VerticalLayout {
+                x: 0px; y: 0px; width: scroll.width - 14px;
+                height: self.preferred-height; spacing: 5px;
+                grid := FocusScope {
+                    height: 82px;
+                    for row in [0, 1, 2]: HorizontalLayout {
+                        x: (grid.width - 128px) / 2;
+                        y: row * 28px; width: 128px; height: 26px; spacing: 4px;
+                        for column in [0, 1, 2]: cell := QuicklaunchChoice {
+                            width: 40px;
+                            property <int> value: row * 3 + column + 1;
+                            text: "" + self.value;
+                            checked: root.slot == self.value;
+                            enabled: !root.busy;
+                            keyboard-focus: grid.has-focus && root.focused-slot == self.value;
+                            chosen => { root.focused-slot = cell.value; root.choose(cell.value); grid.focus(); }
+                        }
+                    }
+                }
+                Rectangle {
+                    height: none.height;
+                    none := QuicklaunchChoice {
+                        x: (parent.width - self.width) / 2; y: 0px;
+                        width: self.preferred-width;
+                        text: Strings.ws-quicklaunch-off;
+                        checked: root.slot == 0;
+                        enabled: !root.busy;
+                        chosen => { root.choose(0); }
+                    }
+                }
+                if root.slot > 0 && root.slot <= root.owners.length && root.owners[root.slot - 1] != root.workspace-id && root.slot <= root.taken.length
+                    && root.taken[root.slot - 1] != "": Text {
+                    text: root.taken[root.slot - 1];
+                    color: Theme.foreground.with-alpha(0.75); font-size: 11px; wrap: word-wrap;
+                }
+                Rectangle { height: 1px; background: Tokens.hairline; }
+                Rectangle {
+                    height: pin.min-height + 4px;
+                    TouchArea {
+                        enabled: root.slot == 0;
+                        changed has-hover => {
+                            if self.has-hover {
+                                Tip.text = Strings.ws-quicklaunch-requires-number;
+                                Tip.x = self.absolute-position.x;
+                                Tip.y = self.absolute-position.y + self.height + 4px;
+                            } else if Tip.text == Strings.ws-quicklaunch-requires-number { Tip.text = ""; }
+                        }
+                    }
+                    pin := CheckBox {
+                        x: 0px; y: (parent.height - self.height) / 2;
+                        width: parent.width; height: self.min-height;
+                        text: Strings.ws-quicklaunch-pin; enabled: root.slot > 0 && !root.busy;
+                        checked <=> root.pinned;
+                    }
+                }
+                if root.error != "": Text {
+                    text: root.error; color: Tokens.danger; font-size: 11px; wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    Rectangle { horizontal-stretch: 1; }
+                    confirm := Button {
+                        min-height: 28px;
+                        text: Strings.ws-quicklaunch-apply; primary: true; enabled: !root.busy;
+                        clicked => { root.apply(root.slot, root.pinned); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Measure a horizontal line independently of its rotated presentation.
+export component WorkspaceRailCaption inherits Rectangle {
+    in property <string> text;
+    /// Quick launch number written after the name in a softer colour, zero
+    /// when there is none to show.
+    in property <int> slot: 0;
+    // Room the number takes after the name, gap included. Reserved first, so
+    // a long name is elided and the number always stays readable.
+    property <length> suffix-extent: root.slot > 0 ? number.preferred-width + 4px : 0px;
+    preferred-height: clamp(line.preferred-width + root.suffix-extent + 20px, 64px, 168px);
+    horizontal := Rectangle {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: max(0px, root.height - 16px);
+        height: min(line.preferred-height, max(0px, root.width - 4px));
+        transform-origin: { x: self.width / 2, y: self.height / 2 };
+        transform-rotation: -90deg;
+        // The name and the number are centred together as one group.
+        property <length> name-width: min(line.preferred-width, max(0px, self.width - root.suffix-extent));
+        property <length> start: max(0px, (self.width - self.name-width - root.suffix-extent) / 2);
+        line := Text {
+            // Cache the horizontal glyph run before its parent rotates it.
+            // This keeps FemtoVG on its unrotated text path.
+            cache-rendering-hint: true;
+            x: horizontal.start; y: 0px;
+            width: horizontal.name-width; height: horizontal.height;
+            text: root.text; color: Theme.foreground; font-size: 12px;
+            wrap: no-wrap; overflow: elide;
+            horizontal-alignment: left; vertical-alignment: center;
+        }
+        number := Text {
+            cache-rendering-hint: true;
+            visible: root.slot > 0;
+            x: horizontal.start + horizontal.name-width + 4px; y: 0px;
+            width: self.preferred-width; height: horizontal.height;
+            text: root.slot; color: Theme.foreground.with-alpha(0.65); font-size: 12px;
+            wrap: no-wrap; vertical-alignment: center;
+        }
+    }
+}
+
+export component WorkspaceQuicklaunchRail inherits FocusScope {
+    in property <[QuicklaunchEntry]> entries;
+    in property <string> current;
+    callback activate(string);
+    function launch(id: string) {
+        if root.enabled {
+            Dismiss.serial += 1; Tip.text = ""; root.activate(id);
+        }
+    }
+    property <int> focused-index: 0;
+    property <bool> reveal-pending: false;
+    property <int> reveal-ticket: 0;
+    changed entries => {
+        Tip.text = "";
+        root.focused-index = root.focused-index.clamp(0, max(0, root.entries.length - 1));
+        root.reveal-pending = true;
+    }
+    changed current => { root.reveal-pending = true; }
+    changed height => { root.reveal-pending = true; }
+    function reveal(y: length, height: length) {
+        let top = -scroll.content-y;
+        if y < top { scroll.content-y = -y; }
+        else if y + height > top + scroll.height { scroll.content-y = scroll.height - y - height; }
+        scroll.content-y = scroll.content-y.clamp(-max(0px, scroll.content-height - scroll.height), 0px);
+    }
+    Timer {
+        running: root.reveal-pending; interval: 1ms;
+        triggered => { root.reveal-pending = false; root.reveal-ticket += 1; }
+    }
+    key-pressed(event) => {
+        if !root.enabled { return reject; }
+        if !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
+            if event.text == Key.UpArrow || event.text == Key.DownArrow {
+                root.focus();
+                root.focused-index = (root.focused-index + (event.text == Key.DownArrow ? 1 : -1)).clamp(0, root.entries.length - 1);
+                root.reveal-pending = true;
+                return accept;
+            }
+            if (event.text == Key.Return || event.text == Key.Space) && root.entries.length > 0 {
+                root.launch(root.entries[root.focused-index].id);
+                return accept;
+            }
+        }
+        reject
+    }
+    scroll := ScrollView {
+        width: root.width; height: root.height;
+        enabled: root.enabled;
+        horizontal-scrollbar-policy: always-off;
+        content-width: self.width;
+        content-height: items.preferred-height;
+        property <length> limit: max(0px, self.content-height - self.height);
+        changed limit => { self.content-y = self.content-y.clamp(-self.limit, 0px); }
+        items := VerticalLayout {
+            x: 0px; y: 0px;
+            width: scroll.width - (scroll.limit > 0px ? 14px : 0px);
+            height: self.preferred-height; padding-top: 4px; padding-bottom: 4px; spacing: 4px;
+            for entry[index] in root.entries: frame := Rectangle {
+                height: caption.preferred-height;
+                property <int> ticket: root.reveal-ticket;
+                changed ticket => {
+                    if (root.has-focus && index == root.focused-index)
+                        || (!root.has-focus && root.current == entry.id) { root.reveal(self.y, self.height); }
+                }
+                chip := Rectangle {
+                    width: min(36px, parent.width - 2px); height: parent.height;
+                    x: (parent.width - self.width) / 2; y: 0px;
+                    border-radius: Tokens.radius-row;
+                    background: root.current == entry.id ? Theme.accent-background.with-alpha(0.18)
+                        : action.hovered ? Theme.alternate-background : transparent;
+                    border-width: 1px;
+                    border-color: action.has-focus || (root.has-focus && index == root.focused-index) ? Theme.foreground
+                        : root.current == entry.id ? Theme.accent-background.with-alpha(0.6) : transparent;
+                    accessible-role: button; accessible-label: entry.tooltip; accessible-enabled: root.enabled;
+                    accessible-action-default => { root.launch(entry.id); }
+                    caption := WorkspaceRailCaption {
+                        x: 0px; y: 0px; width: chip.width; height: chip.height;
+                        text: entry.name;
+                        slot: entry.slot;
+                    }
+                    action := ActionArea {
+                        enabled: root.enabled;
+                        changed has-focus => {
+                            if self.has-focus {
+                                root.focused-index = index;
+                                root.reveal(frame.y, frame.height);
+                            }
+                        }
+                        activated => {
+                            root.focused-index = index;
+                            root.launch(entry.id);
+                        }
+                        changed hovered => {
+                            if self.hovered && root.enabled {
+                                Tip.text = entry.tooltip;
+                                Tip.x = root.absolute-position.x + root.width + 6px;
+                                Tip.y = chip.absolute-position.y + 6px;
+                            } else if Tip.text == entry.tooltip { Tip.text = ""; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

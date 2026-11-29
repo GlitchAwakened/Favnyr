@@ -46,6 +46,49 @@ fn numbering() -> Options {
     }
 }
 
+/// The staging rename of a batch asks the kernel for the existence check and
+/// the move as one operation. A filesystem served by FUSE, every NTFS volume
+/// among them, rejects that request outright, which is why renaming one file
+/// worked on such a volume while a batch reported a refusal. The fallback has
+/// to move the entry and still decline an occupied name.
+#[cfg(target_os = "linux")]
+#[test]
+fn renaming_without_the_atomic_flag_moves_but_never_replaces() {
+    let tree = Tree::new();
+    let source = tree.file("source.txt", b"kept");
+    let free = tree.0.join("free.txt");
+    assert!(platform::rename_checking_first(&source, &free).is_ok());
+    assert_eq!(std::fs::read(&free).unwrap(), b"kept");
+    assert!(!source.exists());
+
+    // An occupied name is declined, and what occupies it stays untouched.
+    let other = tree.file("other.txt", b"intact");
+    let error = platform::rename_checking_first(&free, &other).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&other).unwrap(), b"intact");
+    assert_eq!(std::fs::read(&free).unwrap(), b"kept");
+
+    // A folder holds its name too, and so does a link whose target is gone:
+    // following it would replace something else entirely.
+    let folder = tree.0.join("folder01");
+    std::fs::create_dir(&folder).unwrap();
+    assert_eq!(
+        platform::rename_checking_first(&free, &folder)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    let dangling = tree.0.join("dangling.txt");
+    std::os::unix::fs::symlink(tree.0.join("gone.txt"), &dangling).unwrap();
+    assert_eq!(
+        platform::rename_checking_first(&free, &dangling)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(std::fs::read(&free).unwrap(), b"kept");
+}
+
 #[test]
 fn transformations_preserve_extensions_and_unicode_boundaries() {
     let options = Options {

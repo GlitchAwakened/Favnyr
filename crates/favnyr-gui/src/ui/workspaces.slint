@@ -16,6 +16,9 @@ export component WorkspaceRow inherits Rectangle {
     callback update-now();   // direct "Update" (current amber pill)
     callback delete();
     callback rename(string);
+    /// The inline rename field closes, whether confirmed or cancelled. The
+    /// field held keyboard focus, so the owner hands it back somewhere stable.
+    callback rename-closed();
     in property <string> name;
     in property <int> panels;
     in property <int> tabs;
@@ -25,10 +28,14 @@ export component WorkspaceRow inherits Rectangle {
     in property <bool> is-dirty: false;
     /// Keyboard slot that loads this workspace, 1 to 9. Zero = none.
     in property <int> slot: 0;
+    in property <bool> pinned: false;
     /// Tooltip naming the combination that fires that slot, already composed
     /// and localized. Empty when the action carries no combination.
     in property <string> slot-tip;
-    /// Asks for the slot picker, anchored at the badge.
+    property <string> quicklaunch-tooltip: root.slot <= 0 ? Strings.ws-slot-assign
+        : root.pinned ? Strings.ws-quicklaunch-pinned + (root.slot-tip != "" ? " · " + root.slot-tip : "")
+        : root.slot-tip != "" ? root.slot-tip : Strings.ws-slot-assign;
+    /// Opens quick launch settings, anchored at the badge.
     callback pick-slot(length, length);
     /// Name of the theme this workspace imposes while loaded, already
     /// localized and capped in length, empty when it follows the global one.
@@ -63,6 +70,7 @@ export component WorkspaceRow inherits Rectangle {
             if (root.pending == 2) { root.confirming-delete = true; }
             if (root.pending == 3) {
                 root.editing = false;
+                root.rename-closed();
                 if (root.pending-rename != "") { root.rename(root.pending-rename); }
                 root.pending-rename = "";
             }
@@ -167,9 +175,7 @@ export component WorkspaceRow inherits Rectangle {
                 }
                 changed has-hover => {
                     if (self.has-hover) {
-                        Tip.text = root.slot > 0 && root.slot-tip != ""
-                            ? root.slot-tip
-                            : Strings.ws-slot-assign;
+                        Tip.text = root.quicklaunch-tooltip;
                         Tip.x = self.absolute-position.x;
                         Tip.y = self.absolute-position.y - 26px;
                     } else {

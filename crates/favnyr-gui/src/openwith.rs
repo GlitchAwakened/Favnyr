@@ -1085,14 +1085,6 @@ mod imp {
         None
     }
 
-    /// No `.lnk` shortcuts outside Windows: symbolic links are followed
-    /// natively by the listing (a folder symlink is navigated directly).
-    /// (Not called outside Windows — the API stays symmetric.)
-    #[allow(dead_code)]
-    pub fn resolve_shortcut(_path: &Path) -> Option<std::path::PathBuf> {
-        None
-    }
-
     /// Creating a `.lnk` shortcut — not applicable outside Windows (the "New
     /// shortcut" entry isn't shown there).
     pub fn create_shortcut(_lnk_path: &Path, _target: &Path) -> Result<()> {
@@ -1129,10 +1121,10 @@ pub fn desktop_icon_path(path: &Path) -> Option<std::path::PathBuf> {
     imp::desktop_icon_path(path)
 }
 
-/// Resolves the target of a Windows `.lnk` shortcut (pointed-to path). `None`
-/// outside Windows or if it's not a valid link. (Only called under
-/// `#[cfg(windows)]`; the API stays symmetric across platforms.)
-#[cfg_attr(not(windows), allow(dead_code))]
+/// Resolves the target of a Windows `.lnk` shortcut (pointed-to path), or
+/// `None` if it is not a valid link. Elsewhere symbolic links are followed by
+/// the listing itself, so there is nothing to resolve.
+#[cfg(windows)]
 pub fn resolve_shortcut(path: &Path) -> Option<std::path::PathBuf> {
     imp::resolve_shortcut(path)
 }

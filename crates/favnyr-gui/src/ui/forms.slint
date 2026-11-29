@@ -54,6 +54,8 @@ export component OwRecipeButton inherits Rectangle {
 export component SettingsToggleRow inherits HorizontalLayout {
     in property <string> label;
     in property <string> hint;
+    in property <string> hint-prefix;
+    in property <bool> enabled: true;
     in-out property <bool> checked;
     callback toggled(bool);
     spacing: 12px;
@@ -68,15 +70,22 @@ export component SettingsToggleRow inherits HorizontalLayout {
             color: Theme.foreground;
             wrap: word-wrap;
         }
-        Text {
+        if root.hint-prefix == "" : Text {
             text: root.hint;
             font-size: 11px;
             color: Theme.foreground.with-alpha(0.55);
             wrap: word-wrap;
         }
+        if root.hint-prefix != "" : StyledText {
+            text: @markdown("**\{root.hint-prefix}** \{root.hint}");
+            min-width: 0px;
+            default-font-size: 11px;
+            default-color: Theme.foreground.with-alpha(0.75);
+        }
     }
     CheckBox {
         checked <=> root.checked;
+        enabled: root.enabled;
         toggled => { root.toggled(self.checked); }
     }
 }
@@ -123,7 +132,46 @@ export component SettingsRowButton inherits Rectangle {
     }
 }
 
-/// One tab of the properties panel.
+// A web address, opened in the user's browser when clicked. Only the text
+// itself reacts, so the free end of a row stays inert.
+export component LinkText inherits Rectangle {
+    callback clicked();
+    in property <string> text;
+
+    height: 18px;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    label := Text {
+        x: 0px;
+        y: 0px;
+        width: min(self.preferred-width, root.width);
+        height: root.height;
+        text: root.text;
+        font-size: 12px;
+        color: Theme.accent-background;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    // Underlined under the pointer, as a link reads in a browser.
+    if touch.has-hover : Rectangle {
+        x: 0px;
+        y: root.height - 2px;
+        width: label.width;
+        height: 1px;
+        background: Theme.accent-background;
+    }
+    touch := TouchArea {
+        x: 0px;
+        y: 0px;
+        width: label.width;
+        height: root.height;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+/// One tab of the properties panel, and of the settings panel.
 export component PropTab inherits Rectangle {
     callback clicked();
     in property <string> label;

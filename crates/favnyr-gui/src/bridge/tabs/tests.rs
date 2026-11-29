@@ -66,19 +66,30 @@ fn tab_selection_shift_keeps_its_anchor_and_control_shift_adds_a_range() {
 #[test]
 fn tab_selection_context_keeps_a_batch_and_never_changes_the_active_folder() {
     let mut book = sample(4, 2);
+    let original = ids(&book);
     book.reset_selection();
     book.click(0, true, false);
-    assert_eq!(book.select_context(0), 2);
+    assert_eq!(book.select_context(0), [original[0], original[2]]);
     assert_eq!(selected_indices(&book), [0, 2]);
-    assert_eq!(book.select_context(1), 1);
-    assert_eq!(selected_indices(&book), [1]);
-    assert_eq!(book.active, 2);
-    assert_eq!(book.select_context(99), 0);
-    assert!(!book.click(99, true, true));
-    assert_eq!(selected_indices(&book), [1]);
-    assert!(book.reset_selection());
-    assert!(!book.reset_selection());
+    // A tab outside the selection is the menu's only target without being
+    // marked as selected: the batch made elsewhere is released instead.
+    assert_eq!(book.select_context(1), [original[1]]);
     assert_eq!(selected_indices(&book), [2]);
+    assert_eq!(book.active, 2);
+    assert!(book.select_context(99).is_empty());
+    assert!(!book.click(99, true, true));
+    assert_eq!(selected_indices(&book), [2]);
+    assert!(!book.reset_selection());
+}
+
+#[test]
+fn right_clicking_an_inactive_tab_leaves_the_usual_selection() {
+    let mut book = sample(2, 0);
+    let original = ids(&book);
+    book.reset_selection();
+    assert_eq!(book.select_context(1), [original[1]]);
+    assert_eq!(selected_indices(&book), [0]);
+    assert_eq!(book.active, 0);
 }
 
 #[test]
@@ -95,7 +106,7 @@ fn tab_selection_ranges_skip_hidden_members_and_reconcile_after_collapse() {
     book.click(4, false, true);
     assert_eq!(selected_indices(&book), [4]);
     assert!(!book.click(0, true, false));
-    assert_eq!(book.select_context(0), 0);
+    assert!(book.select_context(0).is_empty());
     assert_eq!(selected_indices(&book), [4]);
     assert!(!book.select(1));
     assert!(!book.groups.get(&id).unwrap().collapsed);
@@ -203,6 +214,44 @@ fn tab_groups_contextual_openings_inherit_membership_but_generic_insertions_do_n
 }
 
 #[test]
+fn several_folders_open_in_order_after_the_active_tab_and_the_first_is_shown() {
+    let mut book = sample(2, 0);
+    let opened = book
+        .open_all_after_active(
+            &[
+                PathBuf::from("folder02"),
+                PathBuf::from("folder03"),
+                PathBuf::from("folder04"),
+            ],
+            false,
+        )
+        .unwrap();
+    assert_eq!(opened, 1);
+    assert_eq!(book.active, opened);
+    let paths: Vec<PathBuf> = book.tabs.iter().map(|t| t.current_path.clone()).collect();
+    assert_eq!(
+        paths,
+        [
+            PathBuf::from("folder01"),
+            PathBuf::from("folder02"),
+            PathBuf::from("folder03"),
+            PathBuf::from("folder04"),
+            PathBuf::from("folder01"),
+        ]
+    );
+    // A lone folder still lands on the tab it just opened, and nothing at all
+    // leaves the book untouched.
+    let alone = book.open_all_after_active(&[PathBuf::from("folder05")], false);
+    assert_eq!(alone, Some(2));
+    assert_eq!(book.active, 2);
+    assert_eq!(book.tabs[2].current_path, PathBuf::from("folder05"));
+    let before = book.tabs.len();
+    assert_eq!(book.open_all_after_active(&[], false), None);
+    assert_eq!(book.tabs.len(), before);
+    assert_eq!(book.active, 2);
+}
+
+#[test]
 fn tab_groups_closure_and_reopening_do_not_reuse_a_group_from_another_view() {
     let mut source = sample(2, 1);
     let source_group = group(&mut source, &[0]);
@@ -238,9 +287,10 @@ fn tab_groups_cross_view_transfer_preserves_target_block_and_cleans_the_source()
     assert_eq!(panels[0].tabs.tabs[panels[0].tabs.active].id, source_active);
     let target = &panels[1].tabs;
     assert_eq!(target.active, 2);
-    let imported = target.tabs[2].tab_group_id.as_deref().unwrap();
-    assert_ne!(imported, target_id);
-    assert_eq!(target.groups.get(imported).unwrap().name, "Group 1 (2)");
+    // A tab moved on its own leaves its group, even as its last member: the
+    // group is not recreated in the target view.
+    assert!(target.tabs[2].tab_group_id.is_none());
+    assert_eq!(target.groups.entries().len(), 1);
     assert!(
         target.tabs[..2]
             .iter()
@@ -541,4 +591,38 @@ fn closing_an_unrelated_tab_keeps_the_group_page_and_closing_its_last_member_cle
     book.close(0).unwrap();
     assert!(book.group_page().is_none());
     assert_eq!(book.tabs[book.active].id, retained);
+}
+
+#[test]
+fn a_preview_tab_shows_no_listing_survives_a_restart_and_turns_back_into_its_folder() {
+    let mut book = sample(1, 0);
+    book.tabs[0].show_hidden = true;
+    book.tabs[0].item_arrangement = ItemArrangement::Grid;
+    let file = PathBuf::from("folder01").join("my_file.txt");
+    let tab = Tab::previewing(file.clone(), &book.tabs[0]);
+    book.insert_after(0, tab).unwrap();
+    assert_eq!(book.active_preview(), Some(file.as_path()));
+    assert!(!book.shows_listing());
+    assert_eq!(book.preview_tab(), Some(1));
+    // Shown as a folder later, it keeps the look of the tab it came from.
+    let preview = &book.tabs[1];
+    assert_eq!(preview.current_path, PathBuf::from("folder01"));
+    assert!(preview.show_hidden);
+    assert_eq!(preview.item_arrangement, ItemArrangement::Grid);
+    // Saved by name only, and a name reaching outside its folder is refused.
+    let mut saved = tab_to_state(preview);
+    assert_eq!(saved.preview_file.as_deref(), Some("my_file.txt"));
+    let restored = tab_from_state(saved.clone());
+    assert_eq!(restored.preview_file.as_deref(), Some(file.as_path()));
+    saved.preview_file = Some("../my_file.txt".into());
+    assert!(tab_from_state(saved).preview_file.is_none());
+    // Duplicated, it is a second preview of the same file, right after it.
+    assert!(book.duplicate(1));
+    assert_eq!(book.tabs[2].preview_file.as_deref(), Some(file.as_path()));
+    assert_eq!(book.active_preview(), Some(file.as_path()));
+    book.close(2).unwrap();
+    book.select(1);
+    assert_eq!(book.tabs[1].stop_previewing(), Some(file));
+    assert!(book.shows_listing());
+    assert!(book.preview_tab().is_none());
 }

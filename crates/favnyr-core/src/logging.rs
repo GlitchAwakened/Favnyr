@@ -18,24 +18,36 @@ use tracing_subscriber::fmt::writer::MakeWriterExt;
 use tracing_subscriber::{EnvFilter, fmt};
 
 /// Initializes the global subscriber. Idempotent: a second call is ignored.
-pub fn init() {
+///
+/// `owns_file` tells whether this process may reset the shared log file. Every
+/// instance writes to the same path, so a window that merely opens a folder or
+/// carries a detached view would otherwise wipe the session of the instance it
+/// was spawned from, which is exactly the session someone reports a problem
+/// about. The same rule already keeps such a window from rewriting the shared
+/// configuration and workspace.
+pub fn init(owns_file: bool) {
     let env = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let format = std::env::var("FAVNYR_LOG_FORMAT").unwrap_or_default();
 
-    // Best-effort log file: create the cache folder then open the file in
-    // TRUNCATE mode (one session = one file). `None` if unavailable →
-    // fall back to console only.
+    // Best-effort log file: create the cache folder, then start a fresh file
+    // for the instance that owns it (one session, one file) and append for the
+    // others. Appending also keeps two processes from scrambling each other's
+    // lines, since every write then lands at the end of the file instead of at
+    // a position each one tracks on its own. `None` if unavailable → fall back
+    // to console only.
     let log_file = {
         let path = crate::paths::log_path();
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&path)
-            .ok()
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true);
+        if owns_file {
+            options.write(true).truncate(true);
+        } else {
+            options.append(true);
+        }
+        options.open(&path).ok()
     };
 
     let res = match log_file {

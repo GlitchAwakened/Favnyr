@@ -2,7 +2,9 @@
 //! selection while dialogs, workers and publication advance independently.
 
 use super::*;
-use crate::archives::{self, Action, Format, Job, Kind, Outcome, Output, TarCompression};
+use crate::archives::{
+    self, Action, CompressOptions, Format, Job, Kind, Outcome, Output, TarCompression, VOLUME_MIB,
+};
 
 type Delivery = (i32, Job, Outcome, bool, String);
 
@@ -107,6 +109,7 @@ pub(super) fn run_opener(
                     format: Format::Zip,
                     tar_compression: TarCompression::None,
                     level: 5,
+                    options: CompressOptions::default(),
                 },
             });
         }
@@ -127,6 +130,9 @@ pub(super) fn run_opener(
 }
 
 pub(super) fn install(window: &MainWindow, state: &AppState) {
+    // Only Windows keeps a file open for writing out of another program's
+    // reach; elsewhere the option would have nothing to change.
+    window.set_archive_shared_available(cfg!(windows));
     let st = state.clone();
     let weak = window.as_weak();
     window.on_archive_poll(move || {
@@ -191,11 +197,20 @@ pub(super) fn install(window: &MainWindow, state: &AppState) {
         if compression {
             let name = normalized_name.expect("validated compression name");
             let level = [0, 1, 3, 5, 7, 9][w.get_archive_level().clamp(0, 5) as usize];
+            // Hidden or greyed options never reach 7-Zip, whatever their box
+            // was left at.
+            let options = CompressOptions {
+                keep_links: format == Format::Tar && w.get_archive_keep_links(),
+                shared: cfg!(windows) && w.get_archive_shared(),
+                volume_mib: VOLUME_MIB
+                    [w.get_archive_volume().clamp(0, VOLUME_MIB.len() as i32 - 1) as usize],
+            };
             job.kind = Kind::Compress {
                 name,
                 format,
                 tar_compression,
                 level,
+                options,
             };
         }
         w.set_archive_password(SharedString::new());
@@ -223,6 +238,11 @@ fn show_prompt(window: &MainWindow, state: &AppState, job: Job, wrong: bool) {
         window.set_archive_format(0);
         window.set_archive_tar_compression(0);
         window.set_archive_level(3);
+        // Each archive starts from the usual one, its options folded away.
+        window.set_archive_advanced_open(false);
+        window.set_archive_keep_links(false);
+        window.set_archive_shared(false);
+        window.set_archive_volume(0);
     }
     *state.archive.prompt.borrow_mut() = Some(job);
     window.set_archive_open(true);
@@ -235,8 +255,10 @@ fn start(window: &MainWindow, state: &AppState, job: Job, password: String) {
     let cancel = Arc::new(AtomicBool::new(false));
     let id = state.ops.register(OpHandle {
         cancel: Some(cancel.clone()),
-        pending_focus: None,
+        pending_focus: Vec::new(),
         targets: Vec::new(),
+        // The tool reads its inputs for the whole run.
+        sources: job.inputs.clone(),
         thumbnail_invalidations: Vec::new(),
         transient_cleanup: None,
         manual_insertion: None,
@@ -304,6 +326,9 @@ fn start(window: &MainWindow, state: &AppState, job: Job, password: String) {
                 OP_ERROR,
                 i18n::tr(lang, "op_errors"),
                 detail.clone(),
+                // An archive tool reports its own reasons; nothing here points
+                // at a folder a terminal could settle.
+                String::new(),
             ));
             notice(window, detail, NoticeKind::Error);
         });
@@ -383,6 +408,7 @@ fn poll(window: &MainWindow, state: &AppState) {
                                 OP_ERROR,
                                 i18n::tr(state.config.borrow().language, "op_errors"),
                                 failure_detail.clone(),
+                                String::new(),
                             ));
                             notice(window, failure_detail, NoticeKind::Error);
                         }

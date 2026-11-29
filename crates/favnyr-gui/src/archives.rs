@@ -170,6 +170,24 @@ fn archive_component_length_is_valid(name: &str) -> bool {
     }
 }
 
+/// Volume sizes offered by the compression popup, in MiB, in its order. 0
+/// writes a single archive; the last one keeps each part under the 4 GiB a
+/// FAT32 drive accepts for a file.
+pub const VOLUME_MIB: [u32; 5] = [0, 25, 100, 700, 4092];
+
+/// The advanced options of a new archive.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompressOptions {
+    /// Symbolic links stored as links rather than as the files they point
+    /// to. 7-Zip does this for TAR only (`-snl`).
+    pub keep_links: bool,
+    /// Files another program holds open for writing are read anyway
+    /// (`-ssw`). Only Windows refuses to read such a file otherwise.
+    pub shared: bool,
+    /// Size of each part in MiB, one of [`VOLUME_MIB`]; 0 for one archive.
+    pub volume_mib: u32,
+}
+
 #[derive(Clone)]
 pub enum Kind {
     Compress {
@@ -177,6 +195,7 @@ pub enum Kind {
         format: Format,
         tar_compression: TarCompression,
         level: u8,
+        options: CompressOptions,
     },
     Extract {
         folder: bool,
@@ -189,6 +208,15 @@ pub struct Job {
     pub inputs: Vec<PathBuf>,
     pub kind: Kind,
 }
+
+/// What extraction does with a path the archive holds more than once.
+///
+/// Extraction writes into an empty private directory, so the only collisions
+/// are inside the archive itself. A tar appended to and some zip writers
+/// store a path again, the later copy being the one meant: `tar` keeps it,
+/// and so does this. Renaming instead left the first copy, often empty,
+/// under the real name and the content under a numbered one.
+const DUPLICATE_ENTRIES: &str = "-aoa";
 
 /// An exclusively created directory. Only this owned tree may be cleaned up.
 pub struct Staging(pub PathBuf);
@@ -380,7 +408,17 @@ fn execute(
     {
         return Ok(ProcessOutcome::PasswordRequired);
     }
-    tracing::warn!(code = ?status.code(), "7-Zip operation failed");
+    // 7-Zip prints its reason on the error stream; the main one only gets
+    // read when the other said nothing.
+    let output = match err.output() {
+        text if text.is_empty() => out.output(),
+        text => text,
+    };
+    tracing::warn!(
+        code = ?status.code(),
+        output = %crate::actions::one_line(&output),
+        "7-Zip operation failed"
+    );
     let stderr = err.finish(cwd);
     let stdout = out.finish(cwd);
     let failure = if stderr.as_ref().is_some_and(|f| f.path.is_some()) {
@@ -439,6 +477,43 @@ fn lone_tar(dir: &Path) -> std::io::Result<Option<PathBuf>> {
         found = Some(path);
     }
     Ok(found)
+}
+
+/// The parts 7-Zip wrote for `archive`, `name.001` onwards, in order.
+///
+/// 7-Zip numbers the output even when nothing needed cutting. A lone part is
+/// the whole archive, so it gets the archive's own name back rather than a
+/// `.001` the user would have to recognise as complete.
+fn volume_parts(archive: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let folder = archive
+        .parent()
+        .ok_or_else(|| std::io::Error::other("missing archive folder"))?;
+    let name = archive
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| std::io::Error::other("missing archive name"))?;
+    let mut parts = Vec::new();
+    for entry in std::fs::read_dir(folder)? {
+        let path = entry?.path();
+        let number = path
+            .file_name()
+            .and_then(|file| file.to_str())
+            .and_then(|file| file.strip_prefix(name)?.strip_prefix('.'))
+            .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|digits| digits.parse::<u64>().ok());
+        if let Some(number) = number {
+            parts.push((number, path));
+        }
+    }
+    parts.sort();
+    match parts.as_slice() {
+        [] => Err(std::io::Error::other("7-Zip wrote no volume")),
+        [(_, only)] => {
+            std::fs::rename(only, archive)?;
+            Ok(vec![archive.to_path_buf()])
+        }
+        _ => Ok(parts.into_iter().map(|(_, path)| path).collect()),
+    }
 }
 
 /// Rejects links that could escape the private tree during publication.
@@ -519,12 +594,15 @@ pub fn run(
         // The directory whose content is published. It stops being `payload`
         // only when that second pass succeeds.
         let mut publish_root = payload.clone();
+        // The archive cut into volumes, whose parts replace it on publication.
+        let mut volumes_of: Option<PathBuf> = None;
         let sources = match &job.kind {
             Kind::Compress {
                 name,
                 format,
                 tar_compression,
                 level,
+                options,
             } => {
                 let Some(output_name) = output_name(name, *format, *tar_compression) else {
                     return Ok(Outcome::Failed(Failure::default()));
@@ -534,6 +612,9 @@ pub fn run(
                     || (!format.supports_password() && !password.is_empty())
                     || (*format != Format::Tar && *tar_compression != TarCompression::None)
                     || ![0, 1, 3, 5, 7, 9].contains(level)
+                    || !VOLUME_MIB.contains(&options.volume_mib)
+                    || (options.keep_links && *format != Format::Tar)
+                    || (options.shared && !cfg!(windows))
                     || job
                         .inputs
                         .iter()
@@ -557,6 +638,13 @@ pub fn run(
                         }
                         .into(),
                     );
+                }
+                // Both act on reading the selection, which only this pass does.
+                if options.keep_links {
+                    args.push("-snl".into());
+                }
+                if options.shared {
+                    args.push("-ssw".into());
                 }
                 args.extend([
                     OsString::from("-spd"),
@@ -603,6 +691,12 @@ pub fn run(
                     intermediate_tar = Some(tar);
                     split_progress = true;
                 }
+                // Only the archive handed to the user is cut, so this lands on
+                // the last pass: after "a", before the "--" ending the switches.
+                if options.volume_mib > 0 {
+                    args.insert(1, format!("-v{}m", options.volume_mib).into());
+                    volumes_of = Some(archive.clone());
+                }
                 vec![archive]
             }
             Kind::Extract { folder } => {
@@ -641,7 +735,7 @@ pub fn run(
                     None => payload.clone(),
                 };
                 args.insert(0, "x".into());
-                args.push("-aou".into());
+                args.push(DUPLICATE_ENTRIES.into());
                 let mut output_arg = OsString::from("-o");
                 output_arg.push(&output);
                 args.extend([output_arg, "--".into(), first.clone().into_os_string()]);
@@ -683,6 +777,10 @@ pub fn run(
         if let Some(path) = intermediate_tar {
             std::fs::remove_file(path)?;
         }
+        let sources = match volumes_of {
+            Some(archive) => volume_parts(&archive)?,
+            None => sources,
+        };
         // The unwrapping pass writes into a directory of its own, so a failure
         // here leaves the first pass's output exactly as it was and still
         // publishable: the archive was opened once, which is the behaviour
@@ -702,7 +800,7 @@ pub fn run(
             };
             let mut second = base_args();
             second.insert(0, "x".into());
-            second.push("-aou".into());
+            second.push(DUPLICATE_ENTRIES.into());
             let mut output_arg = OsString::from("-o");
             output_arg.push(&target);
             second.extend([output_arg, "--".into(), tar.clone().into_os_string()]);
@@ -893,6 +991,7 @@ mod tests {
                 format: Format::Zip,
                 tar_compression: TarCompression::None,
                 level: 5,
+                options: CompressOptions::default(),
             },
         };
         assert!(matches!(
@@ -967,6 +1066,267 @@ mod tests {
         assert!(lone_tar(&nested).unwrap().is_none(), "lone directory");
     }
 
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    /// A stored zip holding `entries` in order, a path allowed more than once,
+    /// as no archiver would write it on purpose.
+    fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let (mut zip, mut central) = (Vec::new(), Vec::new());
+        for (name, data) in entries {
+            let offset = zip.len() as u32;
+            let fields = |record: &mut Vec<u8>| {
+                record.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0x21, 0]);
+                record.extend_from_slice(&crc32(data).to_le_bytes());
+                record.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                record.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                record.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                record.extend_from_slice(&0u16.to_le_bytes());
+            };
+            zip.extend_from_slice(&[0x50, 0x4b, 3, 4, 20, 0]);
+            fields(&mut zip);
+            zip.extend_from_slice(name.as_bytes());
+            zip.extend_from_slice(data);
+            central.extend_from_slice(&[0x50, 0x4b, 1, 2, 20, 0, 20, 0]);
+            fields(&mut central);
+            // Comment length, first disk, internal and external attributes.
+            central.extend_from_slice(&[0; 10]);
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let start = zip.len() as u32;
+        zip.extend_from_slice(&central);
+        zip.extend_from_slice(&[0x50, 0x4b, 5, 6, 0, 0, 0, 0]);
+        zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&start.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip
+    }
+
+    /// A ustar archive holding `entries` in order, a path allowed more than
+    /// once, as appending to an archive leaves it.
+    fn tar_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut tar = Vec::new();
+        for (name, data) in entries {
+            let mut header = [0u8; 512];
+            header[..name.len()].copy_from_slice(name.as_bytes());
+            header[100..107].copy_from_slice(b"0000644");
+            header[108..115].copy_from_slice(b"0000000");
+            header[116..123].copy_from_slice(b"0000000");
+            header[124..135].copy_from_slice(format!("{:011o}", data.len()).as_bytes());
+            header[136..147].copy_from_slice(b"00000000000");
+            header[148..156].copy_from_slice(b"        ");
+            header[156] = b'0';
+            header[257..265].copy_from_slice(b"ustar\x0000");
+            let sum: u32 = header.iter().map(|&byte| u32::from(byte)).sum();
+            header[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+            tar.extend_from_slice(&header);
+            tar.extend_from_slice(data);
+            tar.resize(tar.len().div_ceil(512) * 512, 0);
+        }
+        tar.resize(tar.len() + 1024, 0);
+        tar
+    }
+
+    /// A path stored twice, empty then complete, extracts as its last copy,
+    /// from a zip and from a compressed TAR alike, and nothing is renamed.
+    #[test]
+    #[ignore = "requires FAVNYR_TEST_7ZIP"]
+    fn real_duplicate_entries_extract_as_their_last_copy() {
+        let fixture = Staging::create().unwrap();
+        let entries: [(&str, &[u8]); 3] = [
+            ("svg/icon01.svg", b""),
+            ("svg/icon01.svg", b"<svg/>"),
+            ("notes.txt", b"data"),
+        ];
+        let zip = fixture.0.join("my_archive.zip");
+        std::fs::write(&zip, zip_of(&entries)).unwrap();
+        let tar = fixture.0.join("my_archive.tar");
+        std::fs::write(&tar, tar_of(&entries)).unwrap();
+        let gz = fixture.0.join("my_archive.tar.gz");
+        let packed = Command::new(program())
+            .args(["a", "-tgzip", "-bso0", "-bsp0", "--"])
+            .arg(&gz)
+            .arg(&tar)
+            .status()
+            .unwrap();
+        assert!(packed.success());
+        let cancel = AtomicBool::new(false);
+        for archive in [zip, gz] {
+            let job = Job {
+                program: program(),
+                inputs: vec![archive.clone()],
+                kind: Kind::Extract { folder: false },
+            };
+            let Outcome::Ready(output) = run(&job, "", &cancel, |_| {}) else {
+                panic!("extraction failed: {}", archive.display())
+            };
+            let svg = output
+                .sources
+                .iter()
+                .find(|path| path.ends_with("svg"))
+                .expect("svg folder");
+            assert_eq!(std::fs::read(svg.join("icon01.svg")).unwrap(), b"<svg/>");
+            assert_eq!(
+                std::fs::read_dir(svg).unwrap().count(),
+                1,
+                "{}",
+                archive.display()
+            );
+        }
+    }
+
+    #[test]
+    fn volume_parts_are_the_numbered_files_and_a_lone_one_is_the_archive() {
+        let fixture = Staging::create().unwrap();
+        for name in [
+            "my_archive.zip.002",
+            "my_archive.zip.001",
+            "my_archive.zip.1000",
+            "my_archive.zip.part",
+            "my_archive.zip.",
+            "other.zip.001",
+        ] {
+            std::fs::write(fixture.0.join(name), b"x").unwrap();
+        }
+        let names: Vec<String> = volume_parts(&fixture.0.join("my_archive.zip"))
+            .unwrap()
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        // In numeric order, past the three digits 7-Zip starts with.
+        assert_eq!(
+            names,
+            [
+                "my_archive.zip.001",
+                "my_archive.zip.002",
+                "my_archive.zip.1000"
+            ]
+        );
+
+        let single = Staging::create().unwrap();
+        let archive = single.0.join("my_archive.7z");
+        std::fs::write(single.0.join("my_archive.7z.001"), b"x").unwrap();
+        assert_eq!(
+            volume_parts(&archive).unwrap(),
+            std::slice::from_ref(&archive)
+        );
+        assert!(archive.is_file());
+
+        let empty = Staging::create().unwrap();
+        assert!(volume_parts(&empty.0.join("my_archive.zip")).is_err());
+    }
+
+    /// An archive asked in volumes but small enough for one comes back under
+    /// its own name, for a compressed TAR too, whose last pass is the cut one.
+    #[test]
+    #[ignore = "requires FAVNYR_TEST_7ZIP"]
+    fn real_a_single_volume_is_published_as_the_archive() {
+        let fixture = Staging::create().unwrap();
+        let input = fixture.0.join("my_file.txt");
+        std::fs::write(&input, b"data").unwrap();
+        let cancel = AtomicBool::new(false);
+        for (name, format, tar_compression) in [
+            ("my_archive.zip", Format::Zip, TarCompression::None),
+            ("my_archive.tar.gz", Format::Tar, TarCompression::Gzip),
+        ] {
+            let compress = Job {
+                program: program(),
+                inputs: vec![input.clone()],
+                kind: Kind::Compress {
+                    name: name.into(),
+                    format,
+                    tar_compression,
+                    level: 5,
+                    options: CompressOptions {
+                        volume_mib: 25,
+                        ..CompressOptions::default()
+                    },
+                },
+            };
+            let Outcome::Ready(created) = run(&compress, "", &cancel, |_| {}) else {
+                panic!("compression failed: {name}")
+            };
+            assert_eq!(created.sources.len(), 1, "{name}");
+            assert!(created.sources[0].ends_with(name), "{name}");
+            let extract = Job {
+                program: program(),
+                inputs: vec![created.sources[0].clone()],
+                kind: Kind::Extract { folder: false },
+            };
+            let Outcome::Ready(output) = run(&extract, "", &cancel, |_| {}) else {
+                panic!("extraction failed: {name}")
+            };
+            let file = output
+                .sources
+                .iter()
+                .find(|path| path.ends_with("my_file.txt"))
+                .expect("extracted file");
+            assert_eq!(std::fs::read(file).unwrap(), b"data", "{name}");
+        }
+    }
+
+    /// A TAR made with links kept gives a link back, not a copy of its target.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires FAVNYR_TEST_7ZIP"]
+    fn real_tar_keeps_symbolic_links_as_links() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Staging::create().unwrap();
+        let folder = fixture.0.join("folder01");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("my_file.txt"), b"data").unwrap();
+        symlink("my_file.txt", folder.join("link01")).unwrap();
+        let cancel = AtomicBool::new(false);
+        let compress = Job {
+            program: program(),
+            inputs: vec![folder],
+            kind: Kind::Compress {
+                name: "my_archive.tar".into(),
+                format: Format::Tar,
+                tar_compression: TarCompression::None,
+                level: 5,
+                options: CompressOptions {
+                    keep_links: true,
+                    ..CompressOptions::default()
+                },
+            },
+        };
+        let Outcome::Ready(created) = run(&compress, "", &cancel, |_| {}) else {
+            panic!("compression failed")
+        };
+        let extract = Job {
+            program: program(),
+            inputs: vec![created.sources[0].clone()],
+            kind: Kind::Extract { folder: false },
+        };
+        let Outcome::Ready(output) = run(&extract, "", &cancel, |_| {}) else {
+            panic!("extraction failed")
+        };
+        let link = output.sources[0].join("link01");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
     /// A compressed TAR extracts in one pass, and a container holding a lone
     /// `.tar` still does not.
     #[test]
@@ -988,6 +1348,7 @@ mod tests {
                 format: Format::Tar,
                 tar_compression: TarCompression::Gzip,
                 level: 5,
+                options: CompressOptions::default(),
             },
         };
         let Outcome::Ready(created) = run(&compress, "", &cancel, |_| {}) else {
@@ -1058,6 +1419,7 @@ mod tests {
                 format: Format::SevenZip,
                 tar_compression: TarCompression::None,
                 level: 1,
+                options: CompressOptions::default(),
             },
         };
         let tar_only = archive.parent().unwrap().join("my_archive.tar");
@@ -1112,6 +1474,7 @@ mod tests {
                 format: Format::SevenZip,
                 tar_compression: TarCompression::None,
                 level: 5,
+                options: CompressOptions::default(),
             },
         };
         let cancel = AtomicBool::new(false);
@@ -1159,6 +1522,7 @@ mod tests {
                         format,
                         tar_compression: TarCompression::None,
                         level: 5,
+                        options: CompressOptions::default(),
                     },
                 };
                 if !format.supports_password() && !password.is_empty() {
@@ -1234,6 +1598,7 @@ mod tests {
                     format: Format::Tar,
                     tar_compression: compression,
                     level: 5,
+                    options: CompressOptions::default(),
                 },
             };
             let Outcome::Ready(created) = run(&job, "", &cancel, |_| {}) else {
@@ -1265,6 +1630,7 @@ mod tests {
             format: Format::SevenZip,
             tar_compression: TarCompression::None,
             level: 9,
+            options: CompressOptions::default(),
         };
         assert!(matches!(
             run(&job, "", &cancel, |_| cancel.store(true, Ordering::Relaxed)),

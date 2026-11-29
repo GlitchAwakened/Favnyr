@@ -7,20 +7,20 @@ use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
         UI::{
-            Shell::{
-                BHID_SFObject, CMF_SYNCCASCADEMENU, IContextMenu, IContextMenu2, IShellFolder,
-                IShellItem, SHCreateItemFromParsingName,
-            },
+            Shell::{CMF_SYNCCASCADEMENU, IContextMenu2},
             WindowsAndMessaging::{
                 CreatePopupMenu, GetMenuItemCount, GetMenuItemInfoW, MENUITEMINFOW, MIIM_ID,
                 MIIM_SUBMENU, WM_INITMENUPOPUP,
             },
         },
     },
-    core::{Interface, PCWSTR},
+    core::Interface,
 };
 
-use super::imp::{ID_FIRST, ID_LAST, ShellEntry, ShellMenuSession, canonical_verb, walk_documents};
+use super::imp::{
+    ID_FIRST, ID_LAST, ShellEntry, ShellMenuSession, background_menu, canonical_verb, owner_window,
+    walk_documents,
+};
 
 mod template;
 pub use template::DocumentTemplate;
@@ -72,9 +72,7 @@ impl DocumentMenuSession {
 /// Windows supplies the registered labels, templates, collision handling and
 /// application-specific creation rules. Only the New submenu is exposed.
 pub fn build_for_folder(folder: &Path) -> Result<(DocumentMenuSession, Vec<ShellEntry>)> {
-    let owner = crate::winmsg::self_hwnd()
-        .map_or(HWND::default(), |raw| HWND(raw as *mut core::ffi::c_void));
-    build_with_owner(folder, owner)
+    build_with_owner(folder, owner_window())
 }
 
 /// Discovery owns its apartment and never lends the UI window to shell handlers.
@@ -88,14 +86,7 @@ fn build_with_owner(folder: &Path, owner: HWND) -> Result<(DocumentMenuSession, 
         .ok_or_else(|| anyhow!("initializing the document menu apartment failed"))?;
     unsafe {
         let dir = crate::winutil::wide(&folder.to_string_lossy());
-        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(dir.as_ptr()), None)
-            .context("opening the destination shell item")?;
-        let folder: IShellFolder = item
-            .BindToHandler(None, &BHID_SFObject)
-            .context("binding the destination shell folder")?;
-        let icm: IContextMenu = folder
-            .CreateViewObject(owner)
-            .context("creating the folder background menu")?;
+        let icm = background_menu(&dir, owner)?;
         let hmenu = CreatePopupMenu()?;
         let session = ShellMenuSession { icm, hmenu, dir };
         session

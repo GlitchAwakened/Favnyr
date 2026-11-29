@@ -50,7 +50,6 @@ component FavRow inherits Rectangle {
         && root.node.available;
     property <bool> own-icon: root.file-favorite && root.node.icon.width > 0;
     property <length> ds-y;
-    property <length> row-top;
     property <bool> dragging: false;
     // See the reorderable sections: a drag cut from outside takes this row's
     // own state with it, so it stops looking carried.
@@ -100,7 +99,6 @@ component FavRow inherits Rectangle {
             if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) { Dismiss.serial += 1; }
             if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
                 root.ds-y = self.absolute-position.y + self.mouse-y;
-                root.row-top = self.absolute-position.y;
                 root.dragging = false;
             }
             if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.up) {
@@ -207,6 +205,7 @@ component FavRow inherits Rectangle {
 
 // "Favorites" panel: header (title + actions) + scrollable flattened tree.
 export component FavPanel inherits Rectangle {
+    in property <string> empty-hint: Strings.fav-empty;
     in property <[FavNode]> nodes;
     in property <string> selected-id;
     in property <bool> drag-active;
@@ -219,20 +218,22 @@ export component FavPanel inherits Rectangle {
     callback section-drag-started(int, length, length);
     callback section-drag-moved(int, length, length);
     callback section-drag-dropped(int, length, length);
-    // Target of a tab or file drag over a favorites folder.
+    // Target of a drag over a favorites folder, bookmarked where it is released.
     // ABSOLUTE (window-relative) cursor position, propagated by MainWindow based on
-    // the ONGOING drag (tab OR file — mutually exclusive). Used to know
-    // which favorites folder is hovered, to drop the target there.
-    in property <bool> tab-drag-active: false;
-    in property <length> tab-drag-abs-x: 0px;
-    in property <length> tab-drag-abs-y: 0px;
+    // the ONGOING drag. A tab and a place of the side panel (drive, shortcut,
+    // network folder) share the window's drag position; a file drag has its own.
+    // The two kinds are mutually exclusive. Used to know which favorites folder
+    // is hovered, to drop the target there.
+    in property <bool> bookmark-drag-active: false;
+    in property <length> bookmark-drag-abs-x: 0px;
+    in property <length> bookmark-drag-abs-y: 0px;
     in property <bool> file-drag-active: false;
     in property <length> file-drag-abs-x: 0px;
     in property <length> file-drag-abs-y: 0px;
-    // Is a drag (tab OR file) in progress? + its current position.
-    property <bool> drag-on: root.tab-drag-active || root.file-drag-active;
-    property <length> drag-ax: root.tab-drag-active ? root.tab-drag-abs-x : root.file-drag-abs-x;
-    property <length> drag-ay: root.tab-drag-active ? root.tab-drag-abs-y : root.file-drag-abs-y;
+    // Is a drag (tab, place or file) in progress? + its current position.
+    property <bool> drag-on: root.bookmark-drag-active || root.file-drag-active;
+    property <length> drag-ax: root.bookmark-drag-active ? root.bookmark-drag-abs-x : root.file-drag-abs-x;
+    property <length> drag-ay: root.bookmark-drag-active ? root.bookmark-drag-abs-y : root.file-drag-abs-y;
     // Absolute cursor Y captured continuously during an INTERNAL reorder drag
     // (a file/tab drag carries its own `drag-ay`). Feeds the edge auto-scroll so
     // an off-screen target row can be reached without releasing the drag.
@@ -306,7 +307,7 @@ export component FavPanel inherits Rectangle {
     // or dead zone when there are only root-level favorites) adds AT THE ROOT.
     out property <bool> hover-panel: root.drag-in-frame;
     // Id of the hovered container if it is COLLAPSED and NOT EMPTY → candidate for
-    // auto-expansion during a tab/file drag, like the internal reorder
+    // auto-expansion during a tab, place or file drag, like the internal reorder
     // drag. "" otherwise.
     out property <string> hover-collapsed-container:
         (root.hover-row >= 0 && root.hover-row < root.nodes.length
@@ -420,7 +421,7 @@ export component FavPanel inherits Rectangle {
                             horizontal-alignment: center;
                         }
                         Text {
-                            text: Strings.fav-empty;
+                            text: root.empty-hint;
                             font-size: 11px;
                             color: Theme.foreground.with-alpha(0.45);
                             horizontal-alignment: center;
@@ -438,7 +439,7 @@ export component FavPanel inherits Rectangle {
                     drag-target-index: root.drag-target-index;
                     drag-zone: root.drag-zone;
                     // Highlighted if THIS container is the row targeted by a drag
-                    // (tab OR file).
+                    // (tab, place or file).
                     drop-hover: root.drag-on && i == root.hover-row && n.is-container;
                     activate => { root.row-activate(n.id); }
                     middle-clicked => { root.row-middle(n.id); }
@@ -464,7 +465,7 @@ export component FavPanel inherits Rectangle {
     }
 
     // Edge auto-scroll while a drag hovers the tree: an internal reorder (its
-    // cursor Y flows through `reorder-cursor-y`) or a tab/file drag (`drag-ay`,
+    // cursor Y flows through `reorder-cursor-y`) or a tab, place or file drag (`drag-ay`,
     // gated to the tree's X span so a drag over the file view never scrolls it).
     // The pastille (`hover-row`) is reactive to `content-y`, so it follows the
     // scroll onto the newly revealed containers. Frame reads target the ScrollView

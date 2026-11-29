@@ -2,7 +2,9 @@
 //!
 //! Three families:
 //!   - **Shortcuts**: standard user folders (`dirs`) — Home, Desktop,
-//!     Documents, Downloads, Pictures, Music, Videos.
+//!     Documents, Downloads, Pictures, Music, Videos. On Linux they are
+//!     followed by the folders bookmarked in the GTK bookmark file, which the
+//!     GTK file managers and file dialogs share.
 //!   - **Drives**: mounted volumes (`sysinfo`) — `C:`/`D:`/USB on Windows;
 //!     `/`, `/home`, `/run/media/$USER/*`… on Linux (pseudo-mounts filtered out).
 //!   - **Trash**: a single location. On Linux it's *navigable*
@@ -93,34 +95,174 @@ impl Place {
     }
 }
 
-/// Standard user-folder shortcuts before reachability filtering. Keeping the
-/// unavailable candidates lets the GUI carry one across a rename performed by
-/// Favnyr, while [`user_places`] retains its public existing-only contract.
+/// Shortcuts before reachability filtering: the home folder, the standard
+/// user folders, then on Linux the folders bookmarked in the desktop's shared
+/// bookmark file, each path listed once. Unavailable candidates are kept so
+/// the GUI can carry one across a rename performed by Favnyr; the GUI decides
+/// which ones to show.
 pub fn user_place_candidates() -> Vec<Place> {
+    let home = dirs::home_dir();
     let mut out = Vec::new();
-    let mut push = |dir: Option<PathBuf>, kind: PlaceKind| {
-        if let Some(p) = dir {
-            let name = file_name_of(&p);
-            out.push(Place::simple(kind, p, name));
+    if let Some(home) = &home {
+        out.push(Place::simple(
+            PlaceKind::Home,
+            home.clone(),
+            file_name_of(home),
+        ));
+    }
+    // Conventional folder names, used only when the system declares no
+    // standard folder at all (see `standard_folders_undeclared`).
+    let standard = [
+        (dirs::desktop_dir(), "Desktop"),
+        (dirs::document_dir(), "Documents"),
+        (dirs::download_dir(), "Downloads"),
+        (dirs::picture_dir(), "Pictures"),
+        (dirs::audio_dir(), "Music"),
+        (dirs::video_dir(), "Videos"),
+    ];
+    let fallback_home = home.as_ref().filter(|_| standard_folders_undeclared());
+    for (declared, conventional) in standard {
+        if let Some(path) = declared.or_else(|| fallback_home.map(|home| home.join(conventional))) {
+            let name = file_name_of(&path);
+            out.push(Place::simple(PlaceKind::Folder, path, name));
         }
-    };
-    push(dirs::home_dir(), PlaceKind::Home);
-    push(dirs::desktop_dir(), PlaceKind::Folder);
-    push(dirs::document_dir(), PlaceKind::Folder);
-    push(dirs::download_dir(), PlaceKind::Folder);
-    push(dirs::picture_dir(), PlaceKind::Folder);
-    push(dirs::audio_dir(), PlaceKind::Folder);
-    push(dirs::video_dir(), PlaceKind::Folder);
+    }
+    #[cfg(target_os = "linux")]
+    out.extend(gtk_bookmarks());
+    // A standard folder set to the home folder itself is how the desktop
+    // convention disables it, and a bookmark often repeats a standard folder.
+    dedup_places(&mut out);
     out
 }
 
-/// Shortcuts to standard user folders (the ones that exist).
-pub fn user_places() -> Vec<Place> {
-    user_place_candidates()
+/// Keeps the first place of each path and drops the later ones.
+pub fn dedup_places(places: &mut Vec<Place>) {
+    dedup_by_path(places, |place| &place.path);
+}
+
+/// Keeps the first item of each path and drops the later ones, for any list
+/// whose items carry a place path.
+pub fn dedup_by_path<T>(items: &mut Vec<T>, path_of: impl Fn(&T) -> &Path) {
+    let mut seen: Vec<PathBuf> = Vec::with_capacity(items.len());
+    items.retain(|item| {
+        let path = path_of(item);
+        if seen
+            .iter()
+            .any(|seen| crate::fs::ops::paths_equal(seen, path))
+        {
+            return false;
+        }
+        seen.push(path.to_path_buf());
+        true
+    });
+}
+
+/// Does the system leave every standard user folder undeclared?
+///
+/// On Linux the standard folders are only known through the per-user folder
+/// file, which minimal installations never create. The desktop library then
+/// still falls back to `$HOME/Desktop`; the other conventional English names
+/// are tried the same way, and the caller keeps only those that exist. Once
+/// the file exists it is authoritative, so a folder it disables stays hidden.
+/// Other platforms always declare their standard folders.
+fn standard_folders_undeclared() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        user_dirs_file().is_some_and(|file| !file.exists())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// The per-user file declaring the standard folders.
+#[cfg(target_os = "linux")]
+fn user_dirs_file() -> Option<PathBuf> {
+    dirs::config_dir().map(|dir| dir.join("user-dirs.dirs"))
+}
+
+/// The bookmark file shared by the GTK file managers and file dialogs,
+/// followed by the legacy location they still read when it is missing.
+#[cfg(target_os = "linux")]
+fn gtk_bookmark_files() -> [Option<PathBuf>; 2] {
+    [
+        dirs::config_dir().map(|dir| dir.join("gtk-3.0").join("bookmarks")),
+        dirs::home_dir().map(|home| home.join(".gtk-bookmarks")),
+    ]
+}
+
+/// Local folders bookmarked in the GTK bookmark file. Only the first file
+/// that can be read is used, as the GTK readers do.
+#[cfg(target_os = "linux")]
+fn gtk_bookmarks() -> Vec<Place> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    let Some(text) = gtk_bookmark_files()
         .into_iter()
-        .filter(|place| place.path.is_dir())
+        .flatten()
+        .find_map(|file| std::fs::read(file).ok())
+    else {
+        return Vec::new();
+    };
+    parse_gtk_bookmarks(&text)
+        .into_iter()
+        .map(|(bytes, label)| {
+            let path = PathBuf::from(OsString::from_vec(bytes));
+            let name = label.unwrap_or_else(|| file_name_of(&path));
+            Place::simple(PlaceKind::Folder, path, name)
+        })
         .collect()
 }
+
+/// Reads the lines of a GTK bookmark file: a URI, then an optional label
+/// after the first space. Returns each local path as raw bytes with its
+/// label. Remote locations (`sftp://`, `smb://`…) have no local path and are
+/// skipped, like malformed lines.
+#[cfg(any(target_os = "linux", test))]
+fn parse_gtk_bookmarks(text: &[u8]) -> Vec<(Vec<u8>, Option<String>)> {
+    text.split(|&byte| byte == b'\n')
+        .filter_map(|line| {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let (uri, label) = match line.iter().position(|&byte| byte == b' ') {
+                Some(split) => (&line[..split], Some(&line[split + 1..])),
+                None => (line, None),
+            };
+            let path = crate::file_uri::decode_local_uri(uri)?;
+            let label = label
+                .map(|label| String::from_utf8_lossy(label).trim().to_string())
+                .filter(|label| !label.is_empty());
+            Some((path, label))
+        })
+        .collect()
+}
+
+/// Cheap fingerprint of the files the shortcuts are read from: the standard
+/// folder declarations and the bookmark files. Each is a `stat`, so it can be
+/// polled with the drives; a change means the shortcuts must be read again.
+/// Always `0` on platforms where shortcuts come from fixed system folders.
+pub fn shortcuts_signature() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let [bookmarks, legacy] = gtk_bookmark_files();
+        for file in [user_dirs_file(), bookmarks, legacy].into_iter().flatten() {
+            std::fs::metadata(file)
+                .ok()
+                .map(|meta| (meta.modified().ok(), meta.len()))
+                .hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+#[cfg(target_os = "linux")]
+const LINUX_MOUNTINFO: &str = "/proc/self/mountinfo";
 
 /// LIGHTWEIGHT "signature" of the set of drives/mounts, to cheaply detect an
 /// external change (subst, `net use`, USB, mount…) and refresh the sidebar
@@ -141,8 +283,8 @@ pub fn drives_signature() -> u64 {
     {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        if let Ok(s) = std::fs::read_to_string("/proc/self/mountinfo") {
-            s.hash(&mut h);
+        if let Ok(info) = std::fs::read(LINUX_MOUNTINFO) {
+            info.hash(&mut h);
         }
         // GVFS (user mounts, outside mountinfo): entry names.
         if let Ok(rd) = std::fs::read_dir(gvfs_root()) {
@@ -159,6 +301,13 @@ pub fn drives_signature() -> u64 {
     {
         0
     }
+}
+
+/// Whether Windows has assigned a drive letter, without opening its volume.
+#[cfg(windows)]
+pub fn drive_letter_available(letter: u8) -> bool {
+    letter.is_ascii_alphabetic()
+        && windrives::logical_drives_mask() & (1 << (letter.to_ascii_uppercase() - b'A')) != 0
 }
 
 /// Mounted volumes "visible to the user": LOCAL drives
@@ -222,6 +371,11 @@ pub fn drives() -> Vec<Place> {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    if let Ok(info) = std::fs::read(LINUX_MOUNTINFO) {
+        add_iso9660_mounts(&mut out, &info);
+    }
+
     // ----- Windows: all letters via the Win32 API -----
     #[cfg(windows)]
     for p in windrives::logical_drives() {
@@ -260,6 +414,104 @@ pub fn drives() -> Vec<Place> {
     out
 }
 
+#[cfg(target_os = "linux")]
+struct LinuxMount<'a> {
+    target: &'a [u8],
+    fs_type: &'a str,
+    source: &'a [u8],
+}
+
+#[cfg(target_os = "linux")]
+fn linux_mounts(info: &[u8]) -> impl Iterator<Item = LinuxMount<'_>> {
+    info.split(|&byte| byte == b'\n').filter_map(|line| {
+        let mut fields = line.split(|&byte| byte == b' ');
+        let target = fields.nth(4)?;
+        // Optional fields precede the separator; filesystem and source follow it.
+        fields.find(|&field| field == b"-")?;
+        let fs_type = std::str::from_utf8(fields.next()?).ok()?;
+        let source = fields.next()?;
+        Some(LinuxMount {
+            target,
+            fs_type,
+            source,
+        })
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn mountinfo_path(mut field: &[u8]) -> std::borrow::Cow<'_, Path> {
+    use std::{
+        borrow::Cow,
+        ffi::{OsStr, OsString},
+        os::unix::ffi::{OsStrExt, OsStringExt},
+    };
+
+    if !field.contains(&b'\\') {
+        return Cow::Borrowed(Path::new(OsStr::from_bytes(field)));
+    }
+    // The kernel quotes special bytes with three octal digits.
+    let mut bytes = Vec::with_capacity(field.len());
+    while let [first, rest @ ..] = field {
+        if let [
+            b'\\',
+            a @ b'0'..=b'3',
+            b @ b'0'..=b'7',
+            c @ b'0'..=b'7',
+            tail @ ..,
+        ] = field
+        {
+            bytes.push((*a - b'0') * 64 + (*b - b'0') * 8 + (*c - b'0'));
+            field = tail;
+        } else {
+            bytes.push(*first);
+            field = rest;
+        }
+    }
+    Cow::Owned(PathBuf::from(OsString::from_vec(bytes)))
+}
+
+/// ISO 9660 is filtered out by sysinfo before we can apply our mount policy.
+#[cfg(target_os = "linux")]
+fn add_iso9660_mounts(out: &mut Vec<Place>, info: &[u8]) {
+    for mount in linux_mounts(info).filter(|mount| mount.fs_type == "iso9660") {
+        let target = mountinfo_path(mount.target);
+        if !is_user_facing_mount(&target, mount.fs_type)
+            || out.iter().any(|p| p.path == target.as_ref())
+        {
+            continue;
+        }
+        let source = mountinfo_path(mount.source);
+        let device = source
+            .to_str()
+            .filter(|_| source.starts_with("/dev"))
+            .unwrap_or_default();
+        let name = drive_label(&target, device);
+        // Read-only media have no meaningful writable-space gauge.
+        let mut place = Place::simple(PlaceKind::Drive, target.into_owned(), name);
+        if !device.is_empty() {
+            place.removable = is_removable_mount(&place.path);
+            place.hotplug = is_hotplug_device(device);
+            place.device = device.to_owned();
+        }
+        out.push(place);
+    }
+}
+
+/// The mounted volume holding `path`: of those whose mount point prefixes it,
+/// the one that prefixes it furthest, since `/home` describes a path under it
+/// better than `/` does.
+///
+/// Network locations are left out on purpose. What they report free describes
+/// the server, not what this user may write there, so no decision should rest
+/// on it.
+pub fn volume_holding<'a>(volumes: &'a [Place], path: &Path) -> Option<&'a Place> {
+    volumes
+        .iter()
+        .filter(|place| place.kind == PlaceKind::Drive && !place.path.as_os_str().is_empty())
+        .filter(|place| path.starts_with(&place.path))
+        .max_by_key(|place| place.path.as_os_str().len())
+}
+
 /// Does the path live on a NETWORK filesystem? Used to spare the network
 /// expensive convenience work (e.g. recursive folder mtime, which walks the
 /// whole tree — Explorer does nothing like that on a share).
@@ -285,19 +537,15 @@ pub fn is_network_path(path: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
         // Mount point with the longest prefix → its fstype.
-        let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        let Ok(info) = std::fs::read(LINUX_MOUNTINFO) else {
             return false;
         };
         let mut best: Option<(usize, bool)> = None; // (mount point length, network?)
-        for line in info.lines() {
-            // Format: … field[4] = mount point … "-" fstype source options
-            let mut parts = line.split(' ');
-            let Some(mount) = parts.nth(4) else { continue };
-            let Some(fs) = line.split(" - ").nth(1).and_then(|r| r.split(' ').next()) else {
-                continue;
-            };
-            if path.starts_with(mount) && best.is_none_or(|(l, _)| mount.len() > l) {
-                best = Some((mount.len(), is_network_fs(fs)));
+        for mount in linux_mounts(&info) {
+            let target = mountinfo_path(mount.target);
+            let len = target.as_os_str().len();
+            if path.starts_with(target.as_ref()) && best.is_none_or(|(l, _)| len > l) {
+                best = Some((len, is_network_fs(mount.fs_type)));
             }
         }
         best.map(|(_, net)| net).unwrap_or(false)
@@ -309,6 +557,7 @@ pub fn is_network_path(path: &Path) -> bool {
 }
 
 /// Result of enumerating a network server's shares.
+#[cfg(windows)]
 pub enum NetShares {
     /// Visible shares (possibly empty).
     Ok(Vec<String>),
@@ -320,17 +569,10 @@ pub enum NetShares {
 
 /// VISIBLE SMB shares of a server (`server` = host name without `\\`). Allows
 /// "browsing" a `\\HOST` machine (like Explorer), where `std::fs` can only
-/// list a single share. Windows only (`Unreachable` elsewhere).
+/// list a single share. Windows only: elsewhere a server is not browsable.
+#[cfg(windows)]
 pub fn net_shares(server: &str) -> NetShares {
-    #[cfg(windows)]
-    {
-        windrives::shares_of(server)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = server;
-        NetShares::Unreachable
-    }
+    windrives::shares_of(server)
 }
 
 /// Establishes an authenticated network connection to `resource` (`\\HOST\share`
@@ -1239,7 +1481,8 @@ fn file_name_of(p: &Path) -> String {
 #[cfg(not(windows))]
 fn drive_label(mount: &Path, disk_name: &str) -> String {
     #[cfg(target_os = "linux")]
-    if let Some(label) = linux_volume_label(Path::new(disk_name))
+    if !disk_name.is_empty()
+        && let Some(label) = linux_volume_label(Path::new(disk_name))
         && !label.is_empty()
     {
         return label;
@@ -1642,18 +1885,82 @@ mod tests {
     use super::*;
 
     #[test]
-    fn user_places_includes_existing_home() {
-        let places = user_places();
-        // The home folder always exists in a test environment.
-        if dirs::home_dir().map(|h| h.is_dir()).unwrap_or(false) {
-            assert!(places.iter().any(|p| p.kind == PlaceKind::Home));
+    fn user_place_candidates_start_with_home_and_list_each_path_once() {
+        let places = user_place_candidates();
+        if let Some(home) = dirs::home_dir() {
+            assert_eq!(places.first().map(|p| p.kind), Some(PlaceKind::Home));
+            assert_eq!(places[0].path, home);
         }
-        // All returned paths exist and are folders.
-        for p in &places {
+        for (i, place) in places.iter().enumerate() {
             assert!(
-                p.path.is_dir(),
-                "{} should be a directory",
-                p.path.display()
+                !places[..i].iter().any(|earlier| earlier.path == place.path),
+                "{} is listed twice",
+                place.path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn gtk_bookmarks_keep_local_folders_with_their_labels() {
+        let file = b"file:///home/user01/folder01\n\
+                     file:///home/user01/my%20folder My label\r\n\
+                     sftp://device01/folder02 Remote\n\
+                     \n\
+                     file:///home/user01/folder03 \n\
+                     not-a-uri\n";
+        assert_eq!(
+            parse_gtk_bookmarks(file),
+            vec![
+                (b"/home/user01/folder01".to_vec(), None),
+                (
+                    b"/home/user01/my folder".to_vec(),
+                    Some("My label".to_string())
+                ),
+                (b"/home/user01/folder03".to_vec(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn gtk_bookmarks_keep_non_utf8_folder_names() {
+        assert_eq!(
+            parse_gtk_bookmarks(b"file:///folder01/name%FF"),
+            vec![(b"/folder01/name\xFF".to_vec(), None)]
+        );
+    }
+
+    #[test]
+    fn places_are_listed_once_per_path() {
+        let place = |path: &str, kind| Place::simple(kind, PathBuf::from(path), path.to_string());
+        let mut places = vec![
+            place("folder01", PlaceKind::Home),
+            place("folder01", PlaceKind::Folder),
+            place("folder02", PlaceKind::Folder),
+            place("folder02", PlaceKind::Folder),
+            place("folder03", PlaceKind::Folder),
+        ];
+        dedup_places(&mut places);
+        let kept: Vec<_> = places.iter().map(|p| (p.path.clone(), p.kind)).collect();
+        assert_eq!(
+            kept,
+            vec![
+                (PathBuf::from("folder01"), PlaceKind::Home),
+                (PathBuf::from("folder02"), PlaceKind::Folder),
+                (PathBuf::from("folder03"), PlaceKind::Folder),
+            ]
+        );
+    }
+
+    #[test]
+    fn shortcut_candidates_never_repeat_a_path() {
+        let candidates = user_place_candidates();
+        for (index, place) in candidates.iter().enumerate() {
+            assert!(
+                !candidates[..index]
+                    .iter()
+                    .any(|other| crate::fs::ops::paths_equal(&other.path, &place.path)),
+                "{} is listed twice",
+                place.path.display()
             );
         }
     }
@@ -1941,6 +2248,52 @@ mod tests {
         ));
         assert!(is_user_facing_mount(Path::new("/"), "ext4"));
         assert!(is_user_facing_mount(Path::new("/run/media/u/USB"), "vfat"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mounted_iso_is_added_once_as_a_browsable_drive() {
+        let existing = Place::simple(
+            PlaceKind::Drive,
+            PathBuf::from("/mnt/volume01"),
+            "Existing volume".into(),
+        );
+        let mut drives = vec![existing.clone()];
+        add_iso9660_mounts(
+            &mut drives,
+            br"31 20 7:1 / /run/media/user01/Volume\04002 ro shared:8 - iso9660 none ro
+32 20 7:1 / /run/media/user01/Volume\04002 ro - iso9660 none ro
+33 20 7:2 / /mnt/volume01 ro - iso9660 none ro
+34 20 7:3 / /boot/volume03 ro - iso9660 none ro
+35 20 7:4 / /run/media/user01/volume04 ro - squashfs none ro",
+        );
+        assert_eq!(drives.len(), 2);
+        assert_eq!(drives[0], existing);
+        assert_eq!(drives[1].kind, PlaceKind::Drive);
+        assert_eq!(drives[1].path, Path::new("/run/media/user01/Volume 02"));
+        assert_eq!(drives[1].name, "Volume 02");
+        assert_eq!(drives[1].total_bytes, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mounted_iso_paths_preserve_kernel_path_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let row =
+            br"31 20 7:1 / /mnt/volume\04001\134data\011set\012last ro - iso9660 /dev/loop8p1 ro";
+        let mount = linux_mounts(row).next().unwrap();
+        assert_eq!(mount.fs_type, "iso9660");
+        assert_eq!(mountinfo_path(mount.source), Path::new("/dev/loop8p1"));
+        assert_eq!(
+            mountinfo_path(mount.target).as_os_str().as_bytes(),
+            b"/mnt/volume 01\\data\tset\nlast"
+        );
+        let raw = b"/mnt/volume\xff\\04001";
+        assert_eq!(
+            mountinfo_path(raw).as_os_str().as_bytes(),
+            b"/mnt/volume\xff 01"
+        );
     }
 
     #[test]

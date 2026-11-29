@@ -6,8 +6,14 @@ use std::time::{Duration, Instant};
 pub(super) const TIME_LIMIT: Duration = Duration::from_secs(10);
 pub(super) const MAX_TRIANGLES: u64 = 20_000_000;
 pub(super) const RETAINED_TRIANGLES: usize = 65_536;
-pub(super) const MAX_SIDE: u32 = 256;
+/// Largest side rendered: a thumbnail asks for much less, a full-view
+/// preview for this much at most.
+pub(super) const MAX_SIDE: u32 = 1024;
+/// Pixels a 256 px render may visit. Visits grow with the area drawn, so a
+/// larger render gets a budget in proportion: a mesh drawn as a thumbnail is
+/// drawn in a preview too, the deadline bounding the time either way.
 pub(super) const MAX_PIXEL_VISITS: u64 = 64_000_000;
+const BUDGET_SIDE: u64 = 256;
 pub(super) type Triangle = [[f32; 3]; 3];
 pub(super) type Consumer<'a> = dyn FnMut(Triangle) -> Option<()> + 'a;
 
@@ -52,6 +58,7 @@ pub(super) fn render(
         rgba: vec![0; side * side * 16],
         depth: vec![f32::NEG_INFINITY; side * side * 4],
         pixel_visits: 0,
+        max_visits: visit_budget(side as u64),
     };
     let center: [f64; 3] = std::array::from_fn(|axis| (min[axis] + max[axis]) * 0.5);
     let scale = raster.side as f64 * 0.88 / extent;
@@ -75,6 +82,13 @@ pub(super) fn render(
         return None;
     }
     raster.finish()
+}
+
+/// Pixel visits allowed for a render of `side` pixels, never below the
+/// thumbnail budget.
+fn visit_budget(side: u64) -> u64 {
+    let area = side * side;
+    MAX_PIXEL_VISITS.max(MAX_PIXEL_VISITS / (BUDGET_SIDE * BUDGET_SIDE) * area)
 }
 
 fn check_triangle(triangle: &Triangle, count: &mut u64, deadline: Instant) -> Option<()> {
@@ -185,6 +199,7 @@ struct Raster {
     rgba: Vec<u8>,
     depth: Vec<f32>,
     pixel_visits: u64,
+    max_visits: u64,
 }
 
 impl Raster {
@@ -241,7 +256,7 @@ impl Raster {
             return Some(());
         }
         self.pixel_visits += ((high[0] - low[0]) * (high[1] - low[1])) as u64;
-        if self.pixel_visits > MAX_PIXEL_VISITS {
+        if self.pixel_visits > self.max_visits {
             return None;
         }
         let inverse_area = 1.0 / area;
@@ -316,6 +331,7 @@ mod tests {
             rgba: vec![0; 64],
             depth: vec![f32::NEG_INFINITY; 16],
             pixel_visits: MAX_PIXEL_VISITS,
+            max_visits: visit_budget(2),
         };
         assert!(
             raster
@@ -334,6 +350,7 @@ mod tests {
                 rgba: vec![0; 32 * 32 * 4],
                 depth: vec![f32::NEG_INFINITY; 32 * 32],
                 pixel_visits: 0,
+                max_visits: MAX_PIXEL_VISITS,
             };
             for triangle in triangles {
                 raster.draw(triangle).unwrap();

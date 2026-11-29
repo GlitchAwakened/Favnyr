@@ -71,7 +71,7 @@ pub(in crate::bridge) fn snapshot(
         view,
         dirs: indices
             .iter()
-            .map(|&i| panel.tabs.tabs[i].current_path.clone())
+            .map(|&i| super::native_location(&panel.tabs.tabs[i]))
             .collect(),
         position: None,
     })

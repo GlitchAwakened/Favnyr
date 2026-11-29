@@ -1,0 +1,759 @@
+// Read-only preview of a file, shown by a preview tab in place of the
+// listing. The bridge renders the content off the interface thread and hands
+// over either an image or an excerpt of text; this component lays it out,
+// zooms and moves a picture, turns the pages of a document, lets text be
+// selected, copied and searched, and offers the two ways out: the file's own
+// application, or its folder.
+
+import { PreviewMatch, PreviewView } from "types.slint";
+import { KeyAdapter, NavKeys } from "globals.slint";
+import { Strings } from "strings.slint";
+import { Theme, Tokens } from "theme.slint";
+import { Button } from "widgets.slint";
+import { DeferredLineEditFocus, EditTextInput, NavIconButton } from "controls.slint";
+import { FilterBar, ViewStatusMessage } from "file_list.slint";
+import { ScrollView } from "widgets/scroll.slint";
+
+// Choices made in one preview that the next one keeps, for the session: a
+// pane is created for each preview shown.
+global PreviewChoices {
+    // Long lines of a text wrap instead of running off to the right.
+    in-out property <bool> wrap: false;
+}
+
+component PreviewPager inherits HorizontalLayout {
+    in property <int> position;
+    in property <int> count;
+    in property <image> previous-icon;
+    in property <image> next-icon;
+    in property <string> previous-tip;
+    in property <string> next-tip;
+    callback step(int);
+
+    alignment: start;
+    horizontal-stretch: 0;
+    spacing: 2px;
+
+    NavIconButton {
+        icon: root.previous-icon;
+        tooltip-text: root.previous-tip;
+        enabled: root.position > 1;
+        clicked => { root.step(-1); }
+    }
+    Text {
+        text: root.position + " / " + root.count;
+        font-size: 12px;
+        color: Theme.foreground;
+        vertical-alignment: center;
+    }
+    NavIconButton {
+        icon: root.next-icon;
+        tooltip-text: root.next-tip;
+        enabled: root.position < root.count;
+        clicked => { root.step(1); }
+    }
+}
+
+export component PreviewPane inherits Rectangle {
+    in property <PreviewView> preview;
+    in property <bool> compact: false;
+    // The view showing this preview is the active one.
+    in property <bool> active;
+    // The keyboard is on the list scope, free to be handed to the text. When
+    // it is in a field or a dialog, a text arriving late does not take it.
+    in property <bool> list-keyboard;
+    // Raised by Ctrl+F on this view, and by a cursor key while the keyboard
+    // is elsewhere in it: search the text, or take the keyboard to the text.
+    in property <int> find-request;
+    in property <int> text-focus-request;
+    callback open-file();
+    callback show-in-folder();
+    // A click anywhere on the pane takes the view, as a click on a listing
+    // does, so the keyboard follows the view the user is looking at.
+    callback take-focus();
+    // The text took the keyboard: the view is taken, the keyboard left there.
+    callback text-focused();
+    // Asks for the page `delta` pages away in a document.
+    callback turn-page(int);
+    // Asks for the file `delta` files away in the listing the preview came from.
+    callback step-file(int);
+    callback detach();
+    // A key the text does not use, offered to the application's shortcuts.
+    callback app-key(KeyEvent) -> bool;
+    // Escape in the text: the preview is left.
+    callback leave();
+    // Searches the text from a byte offset, forward or back.
+    callback find(string, int, bool) -> PreviewMatch;
+    background: Theme.background;
+
+    // ===== Text =====
+    property <bool> showing-text: root.preview.state == 2;
+    property <bool> wrap: PreviewChoices.wrap;
+    // One character of the text's font, to place a line or a column.
+    property <length> line-height: probe.preferred-height;
+    property <length> char-width: probe.preferred-width;
+    probe := Text {
+        visible: false;
+        text: "0";
+        font-family: "monospace";
+        font-size: 12px;
+    }
+
+    // The text takes the keyboard when it shows in the active view, so the
+    // arrows, Page Up / Page Down, Ctrl+A and Ctrl+C read it at once. A
+    // preview following another view leaves the keyboard there.
+    property <bool> text-ready: root.active && root.showing-text;
+    changed text-ready => { if (root.text-ready) { root.text-focus-armed = true; } }
+    changed text-focus-request => { if (root.showing-text) { root.text-focus-armed = true; } }
+    init => { root.text-focus-armed = root.text-ready; }
+    property <bool> text-focus-armed: false;
+    DeferredLineEditFocus {
+        armed <=> root.text-focus-armed;
+        blocked: !root.list-keyboard && !text-input.has-focus && !find-bar.has-keyboard;
+        apply-focus => { text-input.focus(); }
+    }
+
+    // Another file starts afresh: at its top, fitted, with nothing selected.
+    // The search stays open on the new text, counted again once it is there.
+    property <int> shown-file: root.preview.file-id;
+    changed shown-file => {
+        root.fit-picture();
+        text-scroll.content-x = 0px;
+        text-scroll.content-y = 0px;
+        text-input.clear-selection();
+        root.found = { };
+    }
+    property <bool> text-settled: root.showing-text && !root.preview.busy;
+    changed text-settled => {
+        if (root.text-settled && root.find-open && root.find-text != "") {
+            root.recount();
+        }
+    }
+
+    // Keeps the point (`x`, `y`) of the text in view, `y` being the top of a
+    // line. A caret moves the text just enough; a match found elsewhere is
+    // brought a third of the way down, with what leads to it above.
+    function reveal(x: length, y: length, centre: bool) {
+        let room-y = text-scroll.visible-height;
+        let lowest = min(0px, room-y - text-scroll.content-height);
+        if (y + text-scroll.content-y < 0px || y + root.line-height + text-scroll.content-y > room-y) {
+            let wanted = centre ? room-y / 3 - y
+                : y + text-scroll.content-y < 0px ? -y
+                : room-y - y - root.line-height;
+            text-scroll.content-y = max(lowest, min(0px, wanted));
+        }
+        if (!root.wrap) {
+            let room-x = text-scroll.visible-width - 24px;
+            let leftmost = min(0px, text-scroll.visible-width - text-scroll.content-width);
+            if (x + text-scroll.content-x < 0px || x + text-scroll.content-x > room-x) {
+                text-scroll.content-x = max(leftmost, min(0px, centre ? room-x / 2 - x : x + text-scroll.content-x < 0px ? -x : room-x - x));
+            }
+        }
+    }
+
+    // Scrolls the text by `step` without moving the caret.
+    function scroll-by(step: length) {
+        let lowest = min(0px, text-scroll.visible-height - text-scroll.content-height);
+        text-scroll.content-y = max(lowest, min(0px, text-scroll.content-y - step));
+    }
+
+    function scroll-page(direction: int) {
+        root.scroll-by(direction * max(root.line-height,
+            text-scroll.visible-height - 2 * root.line-height));
+    }
+
+    // ===== Search in the text =====
+    property <bool> find-open: false;
+    property <string> find-text;
+    property <PreviewMatch> found;
+    changed find-request => {
+        if (root.find-request > 0 && root.showing-text) {
+            root.open-find();
+        }
+    }
+
+    // Opens the search, or gives it the keyboard back, counting again in
+    // case the text changed while it was closed.
+    function open-find() {
+        root.find-open = true;
+        find-bar.take-keyboard-now();
+        if (root.find-text != "") {
+            root.recount();
+        }
+    }
+
+    // Counts the matches again after the text changed, keeping the place
+    // and the view: a log read again does not jump.
+    function recount() {
+        // Read back from `found`: the generated code moves a local structure
+        // into the property instead of copying it.
+        root.found = root.find(root.find-text, root.found.count > 0 ? root.found.start : 0, true);
+        if (root.found.count > 0) {
+            text-input.set-selection-offsets(root.found.start, root.found.end);
+        }
+    }
+
+    // F3 and Shift+F3 go to the next and previous match, the search open
+    // or not, as in an editor.
+    function find-key-f3(event: KeyEvent) -> bool {
+        if (event.text != Key.F3 || root.find-text == ""
+                || event.modifiers.control || event.modifiers.alt || event.modifiers.meta) {
+            return false;
+        }
+        root.find-step(!event.modifiers.shift);
+        return true;
+    }
+
+    // Selects match `m` and brings it into view. Its line is exact while
+    // lines do not wrap, and estimated from its place among the lines when
+    // they do.
+    function show-match(m: PreviewMatch) {
+        root.found = m;
+        if (m.count == 0) {
+            text-input.clear-selection();
+            return;
+        }
+        text-input.set-selection-offsets(m.start, m.end);
+        let y = 10px + (root.wrap
+            ? text-input.height * m.line / max(1, root.preview.lines)
+            : root.line-height * m.line);
+        root.reveal(10px + root.char-width * m.column, y, true);
+    }
+
+    // Typing keeps the match where it is while it still fits; the arrows
+    // and Enter go to the next or previous one.
+    function find-again() {
+        root.show-match(root.find(root.find-text, root.found.count > 0 ? root.found.start : 0, true));
+    }
+
+    function find-step(forward: bool) {
+        let from = root.found.count == 0 ? 0 : forward ? root.found.start + 1 : root.found.start;
+        root.show-match(root.find(root.find-text, from, forward));
+    }
+
+    function close-find() {
+        root.find-open = false;
+        text-input.focus();
+    }
+
+    // Keys of the search field. With Ctrl, Alt or Meta they are the
+    // application's: Alt+Up still shows the folder, Alt+Enter the properties.
+    function find-key(event: KeyEvent) -> bool {
+        if (root.find-key-f3(event)) {
+            return true;
+        }
+        let plain = !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta;
+        if (plain && event.text == Key.Return) {
+            root.find-step(!event.modifiers.shift);
+            return true;
+        }
+        if (plain && (event.text == Key.DownArrow || event.text == Key.UpArrow)) {
+            root.find-step(event.text == Key.DownArrow);
+            return true;
+        }
+        if (event.text == Key.Escape) {
+            root.close-find();
+            return true;
+        }
+        return root.app-key(event);
+    }
+
+    // Another file or page is on its way while the current one stays shown.
+    // A read that lasts dims it and says so; a quick one changes nothing.
+    property <bool> reading: root.preview.busy && root.preview.state != 0;
+    property <bool> document: root.preview.pages > 0;
+    // The followed selection has nothing to preview.
+    property <bool> blank: root.preview.state == 4;
+
+    // Size of the picture in its rendered pixels, which were rendered for
+    // the physical screen, hence `phx`.
+    property <length> natural-w: root.preview.image.width * 1phx;
+    property <length> natural-h: root.preview.image.height * 1phx;
+    // Scale showing the whole picture, never above its own size: a small
+    // picture or icon stays sharp.
+    property <float> fit: min(1, min(
+        content.width / max(1phx, root.natural-w),
+        content.height / max(1phx, root.natural-h)));
+    // Scale filling the width, for reading a document page.
+    property <float> width-fit: content.width / max(1phx, root.natural-w);
+    // Zoom chosen with Ctrl and the wheel, or a double click; 0 fits.
+    property <float> zoom: 0;
+    property <bool> zoomed: root.zoom > 0;
+    property <float> max-zoom: max(root.fit, 4);
+    property <float> scale: root.zoomed ? root.zoom : root.fit;
+    property <length> shown-w: root.natural-w * root.scale;
+    property <length> shown-h: root.natural-h * root.scale;
+    // Zoom against the file's own pixels, when they are known.
+    property <int> zoom-percent: root.preview.pixel-width > 0
+        ? round(root.shown-w / 1phx / root.preview.pixel-width * 100) : 0;
+    // How far a zoomed picture was moved from the centre of the pane. Kept
+    // as asked and bounded where it is read, so a resize never leaves the
+    // picture out of the pane, and a large value means "to that edge".
+    property <length> pan-x;
+    property <length> pan-y;
+    property <length> left: (content.width - root.shown-w) / 2
+        + root.bounded(root.pan-x, root.shown-w, content.width);
+    property <length> top: (content.height - root.shown-h) / 2
+        + root.bounded(root.pan-y, root.shown-h, content.height);
+
+    // Another page of the same document keeps the zoom, for reading a page
+    // after the other, and starts at its top, or at its bottom when the
+    // wheel went back to it. Another file fits again (see `shown-file`).
+    property <int> shown-page: root.preview.page;
+    property <bool> land-at-bottom: false;
+    changed shown-page => {
+        root.pan-y = root.land-at-bottom ? -100000px : 100000px;
+        root.land-at-bottom = false;
+    }
+
+    // Wheel travel gathered towards a page turn. A touchpad or a free
+    // spinning wheel sends many small steps: a page turns once the travel
+    // reaches a notch, then the wheel rests until the gesture stops.
+    property <length> wheel-travel;
+    property <bool> wheel-resting: false;
+    property <int> wheel-events;
+    property <int> wheel-seen;
+    Timer {
+        interval: 160ms;
+        running: root.wheel-resting;
+        triggered => {
+            if (root.wheel-events == root.wheel-seen) {
+                root.wheel-resting = false;
+                root.wheel-travel = 0px;
+            }
+            root.wheel-seen = root.wheel-events;
+        }
+    }
+
+    function wheel-page(dy: length) {
+        if (root.wheel-resting) {
+            root.wheel-events += 1;
+            return;
+        }
+        if ((dy < 0px && root.wheel-travel > 0px) || (dy > 0px && root.wheel-travel < 0px)) {
+            root.wheel-travel = 0px;
+        }
+        root.wheel-travel += dy;
+        if (abs(root.wheel-travel) < 20px) {
+            return;
+        }
+        let forward = root.wheel-travel < 0px;
+        root.wheel-travel = 0px;
+        root.wheel-resting = true;
+        root.wheel-seen = root.wheel-events;
+        root.land-at-bottom = !forward && root.preview.page > 0;
+        root.turn-page(forward ? 1 : -1);
+    }
+
+    function fit-picture() {
+        root.zoom = 0;
+        root.pan-x = 0;
+        root.pan-y = 0;
+    }
+
+    // An offset within what lets the picture still cover the pane: none
+    // when it fits, half the overflow either way when it does not.
+    pure function bounded(offset: length, shown: length, room: length) -> length {
+        return max(-max(0px, (shown - room) / 2), min(max(0px, (shown - room) / 2), offset));
+    }
+
+    // Zooms by `factor` around the point (`x`, `y`) of the pane, which stays
+    // under the pointer.
+    function zoom-at(factor: float, x: length, y: length) {
+        let next = min(root.max-zoom, max(root.fit, root.scale * factor));
+        if (next <= root.fit * 1.001) {
+            root.fit-picture();
+            return;
+        }
+        let u = (x - root.left) / root.scale;
+        let v = (y - root.top) / root.scale;
+        let w = root.natural-w * next;
+        let h = root.natural-h * next;
+        root.zoom = next;
+        root.pan-x = root.bounded(x - u * next - (content.width - w) / 2, w, content.width);
+        root.pan-y = root.bounded(y - v * next - (content.height - h) / 2, h, content.height);
+    }
+
+    function move-by(dx: length, dy: length) {
+        root.pan-x = root.bounded(root.pan-x + dx, root.shown-w, content.width);
+        root.pan-y = root.bounded(root.pan-y + dy, root.shown-h, content.height);
+    }
+
+    TouchArea {
+        clicked => { root.take-focus(); }
+    }
+
+    VerticalLayout {
+        padding-top: 6px;
+        spacing: 8px;
+
+        if !root.compact : HorizontalLayout {
+            spacing: 8px;
+            if root.preview.siblings > 1 : PreviewPager {
+                position: root.preview.sibling;
+                count: root.preview.siblings;
+                previous-icon: @image-url("../../assets/icons/chevron-left.svg");
+                next-icon: @image-url("../../assets/icons/chevron-right.svg");
+                previous-tip: NavKeys.hint(Strings.preview-prev-file, NavKeys.prev-file);
+                next-tip: NavKeys.hint(Strings.preview-next-file, NavKeys.next-file);
+                step(delta) => { root.take-focus(); root.step-file(delta); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            // Nothing shown, nothing to open or to show in its folder.
+            if !root.blank : NavIconButton {
+                icon: @image-url("../../assets/icons/detach.svg");
+                tooltip-text: Strings.preview-detach;
+                clicked => { root.detach(); }
+            }
+            if !root.blank : Button {
+                text: Strings.preview-show-in-folder;
+                clicked => { root.take-focus(); root.show-in-folder(); }
+            }
+            if !root.blank : Button {
+                text: Strings.ctx-open;
+                primary: true;
+                clicked => { root.take-focus(); root.open-file(); }
+            }
+        }
+
+        // The tools belong to the displayed media and are shared by both preview modes.
+        if root.compact || root.showing-text || root.preview.pages > 1 : HorizontalLayout {
+            alignment: root.compact ? stretch : start;
+            padding-left: root.compact ? 6px : 0px;
+            padding-right: root.compact ? 6px : 0px;
+            spacing: 4px;
+            if root.preview.pages > 1 : PreviewPager {
+                position: root.preview.page + 1;
+                count: root.preview.pages;
+                previous-icon: @image-url("../../assets/icons/chevron-up.svg");
+                next-icon: @image-url("../../assets/icons/chevron-down.svg");
+                previous-tip: NavKeys.hint(Strings.preview-prev-page, NavKeys.page-up);
+                next-tip: NavKeys.hint(Strings.preview-next-page, NavKeys.page-down);
+                step(delta) => { root.take-focus(); root.turn-page(delta); }
+            }
+            if root.showing-text : NavIconButton {
+                icon: @image-url("../../assets/icons/search.svg");
+                tooltip-text: NavKeys.hint(Strings.preview-find-hint, NavKeys.find);
+                selected: root.find-open;
+                clicked => { root.open-find(); }
+            }
+            if root.showing-text : NavIconButton {
+                icon: @image-url("../../assets/icons/wrap-text.svg");
+                tooltip-text: Strings.preview-wrap;
+                selected: root.wrap;
+                clicked => {
+                    PreviewChoices.wrap = !PreviewChoices.wrap;
+                    // Wrapped lines have no horizontal offset to keep.
+                    text-scroll.content-x = 0px;
+                }
+            }
+            if root.compact : Rectangle { horizontal-stretch: 1; }
+            if root.compact : Button {
+                text: Strings.ctx-open;
+                primary: true;
+                enabled: !root.blank;
+                clicked => { root.take-focus(); root.open-file(); }
+            }
+        }
+
+        content := Rectangle {
+            vertical-stretch: 1;
+            border-radius: Tokens.radius-row;
+            background: Theme.alternate-background.with-alpha(0.35);
+            clip: true;
+            states [
+                dimmed when root.reading : {
+                    opacity: 0.4;
+                    in {
+                        animate opacity { delay: 300ms; duration: 150ms; }
+                    }
+                }
+            ]
+
+            // As a group page says it has no folder to show.
+            if root.blank : ViewStatusMessage {
+                x: 0px;
+                y: 0px;
+                width: content.width;
+                height: content.height;
+                icon: @image-url("../../assets/icons/eye-off.svg");
+                icon-color: Theme.accent-background;
+                heading: Strings.preview-none-title;
+                detail: root.preview.blank-detail;
+                hint: Strings.preview-none-hint;
+            }
+
+            if root.preview.state == 1 : Image {
+                source: root.preview.image;
+                image-fit: contain;
+                x: root.left;
+                y: root.top;
+                width: root.shown-w;
+                height: root.shown-h;
+            }
+
+            // Ctrl and the wheel zoom around the pointer. A double click
+            // switches between fitting and the picture's own size, or for a
+            // document between the whole page and its width. A zoomed picture
+            // moves by dragging or with the wheel, which goes on to the next
+            // page past the edge of a document page. Fitted, the wheel turns
+            // the pages.
+            if root.preview.state == 1 : TouchArea {
+                x: 0px;
+                y: 0px;
+                width: content.width;
+                height: content.height;
+                property <length> start-x;
+                property <length> start-y;
+                mouse-cursor: !root.zoomed ? MouseCursor.default
+                    : self.pressed ? MouseCursor.grabbing : MouseCursor.grab;
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down) {
+                        root.take-focus();
+                        self.start-x = root.bounded(root.pan-x, root.shown-w, content.width);
+                        self.start-y = root.bounded(root.pan-y, root.shown-h, content.height);
+                    }
+                }
+                moved => {
+                    if (self.pressed && root.zoomed) {
+                        root.pan-x = root.bounded(
+                            self.start-x + self.mouse-x - self.pressed-x, root.shown-w, content.width);
+                        root.pan-y = root.bounded(
+                            self.start-y + self.mouse-y - self.pressed-y, root.shown-h, content.height);
+                    }
+                }
+                double-clicked => {
+                    if (root.zoomed) {
+                        root.fit-picture();
+                    } else if (root.document && root.width-fit > root.fit * 1.05) {
+                        root.zoom = min(root.max-zoom, root.width-fit);
+                        root.pan-x = 0px;
+                        root.pan-y = 100000px;
+                    } else {
+                        root.zoom-at((root.fit < 1 ? 1 : 2) / root.scale, self.mouse-x, self.mouse-y);
+                    }
+                }
+                scroll-event(event) => {
+                    if (event.modifiers.control) {
+                        if (event.delta-y > 0) { root.zoom-at(1.25, self.mouse-x, self.mouse-y); }
+                        if (event.delta-y < 0) { root.zoom-at(0.8, self.mouse-x, self.mouse-y); }
+                        return accept;
+                    }
+                    if (root.zoomed) {
+                        // Shift sends the wheel sideways, unless the system
+                        // already did, as the listing reads it.
+                        let sideways = event.modifiers.shift || event.delta-x != 0px;
+                        let dx = !sideways ? 0px
+                            : event.delta-x != 0px ? event.delta-x : event.delta-y;
+                        let dy = event.modifiers.shift ? 0px : event.delta-y;
+                        let before = root.top;
+                        root.move-by(dx, dy);
+                        if (root.document && dy != 0px && root.top == before) {
+                            root.wheel-page(dy);
+                        }
+                        return accept;
+                    }
+                    if (root.preview.pages > 1 && event.delta-y != 0px) {
+                        root.wheel-page(event.delta-y);
+                    }
+                    return accept;
+                }
+            }
+
+            // Monospace and unwrapped by default: a script or a configuration
+            // file reads by its indentation, which wrapping would break. A
+            // read-only field rather than a label, for selecting and copying.
+            // Always in the tree, so the search can reach it.
+            text-scroll := ScrollView {
+                x: 0px;
+                y: 0px;
+                width: content.width;
+                height: content.height;
+                visible: root.showing-text;
+                content-width: root.wrap ? self.visible-width
+                    : max(self.visible-width, text-input.width + 20px);
+                content-height: max(self.visible-height, text-input.height + 20px);
+                text-input := EditTextInput {
+                    x: 10px;
+                    y: 10px;
+                    width: root.wrap ? max(0px, text-scroll.visible-width - 20px)
+                        : max(text-scroll.visible-width - 20px, self.preferred-width);
+                    height: self.preferred-height;
+                    text: root.preview.text;
+                    read-only: true;
+                    single-line: false;
+                    wrap: root.wrap ? word-wrap : no-wrap;
+                    font-family: "monospace";
+                    font-size: 12px;
+                    color: Theme.foreground;
+                    selection-background-color: Theme.accent-background.with-alpha(0.5);
+                    selection-foreground-color: Theme.foreground;
+                    cursor-position-changed(cursor) => {
+                        root.reveal(10px + cursor.x, 10px + cursor.y, false);
+                    }
+                    changed has-focus => { if (self.has-focus) { root.text-focused(); } }
+                    key-pressed(event) => {
+                        // Ctrl+C copies the selected text; with nothing
+                        // selected it copies the file, as in any preview.
+                        let copying = event.modifiers.control && !event.modifiers.alt
+                            && !event.modifiers.meta && !event.modifiers.shift
+                            && (KeyAdapter.normalize-key(event.text) == "C" || event.text == "\u{3}");
+                        if (copying && self.anchor-position-byte-offset == self.cursor-position-byte-offset) {
+                            return root.app-key(event) ? accept : reject;
+                        }
+                        if (self.edit-shortcut(event)) { return accept; }
+                        if (root.find-key-f3(event)) { return accept; }
+                        // Delete with text selected is a habit from editing
+                        // text, never meant for the file: it does nothing.
+                        if (event.text == Key.Delete
+                                && self.anchor-position-byte-offset != self.cursor-position-byte-offset) {
+                            return accept;
+                        }
+                        // Ctrl+Up / Ctrl+Down move the text by a line.
+                        if (event.modifiers.control && !event.modifiers.alt && !event.modifiers.shift
+                                && (event.text == Key.UpArrow || event.text == Key.DownArrow)) {
+                            root.scroll-by((event.text == Key.DownArrow ? 1 : -1) * root.line-height);
+                            return accept;
+                        }
+                        // Moving the caret, Shift extending the selection, is
+                        // the field's; with Alt it is the application's.
+                        let caret = event.text == Key.UpArrow || event.text == Key.DownArrow
+                            || event.text == Key.LeftArrow || event.text == Key.RightArrow
+                            || event.text == Key.Home || event.text == Key.End;
+                        if (caret && !event.modifiers.alt && !event.modifiers.meta) {
+                            return reject;
+                        }
+                        if ((event.text == Key.PageUp || event.text == Key.PageDown)
+                                && !event.modifiers.control && !event.modifiers.alt
+                                && !event.modifiers.meta) {
+                            root.scroll-page(event.text == Key.PageDown ? 1 : -1);
+                            return accept;
+                        }
+                        // Escape closes the search first, the preview next.
+                        if (event.text == Key.Escape) {
+                            if (root.find-open) {
+                                root.close-find();
+                            } else {
+                                root.leave();
+                            }
+                            return accept;
+                        }
+                        return root.app-key(event) ? accept : reject;
+                    }
+                }
+            }
+
+            if root.preview.state == 0 || root.preview.state == 3 : Text {
+                x: 16px;
+                width: content.width - 32px;
+                y: (content.height - self.height) / 2;
+                text: root.preview.state == 0 ? Strings.preview-loading : root.preview.message;
+                font-size: 13px;
+                color: Theme.foreground.with-alpha(0.6);
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    // Says a slow read is under way, over the dimmed content.
+    Rectangle {
+        x: content.x + (content.width - self.width) / 2;
+        y: content.y + 10px;
+        width: loading-label.preferred-width + 20px;
+        height: 26px;
+        border-radius: 13px;
+        background: Theme.surface.with-alpha(0.92);
+        border-width: 1px;
+        border-color: Theme.border;
+        opacity: 0;
+        loading-label := Text {
+            x: 10px;
+            y: (parent.height - self.height) / 2;
+            text: Strings.preview-loading;
+            font-size: 11px;
+            color: Theme.foreground;
+        }
+        states [
+            shown when root.reading : {
+                opacity: 1;
+                in {
+                    animate opacity { delay: 300ms; duration: 150ms; }
+                }
+            }
+        ]
+    }
+
+    // Search in the text, floating over its top right corner as in an
+    // editor. Kept in the tree and shown again, so Ctrl+F can hand its field
+    // the keyboard each time.
+    Rectangle {
+        visible: root.find-open && root.showing-text;
+        x: content.x + content.width - self.width - 8px;
+        y: content.y + 8px;
+        width: min(440px, max(0px, content.width - 16px));
+        height: 42px;
+        border-radius: 8px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border;
+        HorizontalLayout {
+            padding: 5px;
+            spacing: 4px;
+            find-bar := FilterBar {
+                horizontal-stretch: 1;
+                icon: @image-url("../../assets/icons/search.svg");
+                text: root.find-text;
+                hint: Strings.preview-find-hint;
+                dismissible: true;
+                edited(value) => {
+                    root.find-text = value;
+                    root.find-again();
+                }
+                close => { root.close-find(); }
+                app-key(event) => { return root.find-key(event); }
+                focused => { root.text-focused(); }
+            }
+            Text {
+                text: root.find-text == "" ? "" : root.found.index + " / " + root.found.count;
+                font-size: 12px;
+                color: root.find-text != "" && root.found.count == 0
+                    ? Tokens.danger : Theme.foreground.with-alpha(0.75);
+                vertical-alignment: center;
+                min-width: 44px;
+                horizontal-alignment: center;
+            }
+            NavIconButton {
+                icon: @image-url("../../assets/icons/chevron-up.svg");
+                tooltip-text: Strings.preview-find-prev;
+                enabled: root.found.count > 0;
+                clicked => { root.find-step(false); }
+            }
+            NavIconButton {
+                icon: @image-url("../../assets/icons/chevron-down.svg");
+                tooltip-text: Strings.preview-find-next;
+                enabled: root.found.count > 0;
+                clicked => { root.find-step(true); }
+            }
+        }
+    }
+
+    // How far a picture is zoomed, against the file's own pixels.
+    if root.zoomed && root.zoom-percent > 0 : Rectangle {
+        x: content.x + content.width - self.width - 10px;
+        y: content.y + content.height - self.height - 10px;
+        width: zoom-label.preferred-width + 16px;
+        height: 24px;
+        border-radius: 5px;
+        background: Theme.surface.with-alpha(0.92);
+        border-width: 1px;
+        border-color: Theme.border;
+        zoom-label := Text {
+            x: 8px;
+            y: (parent.height - self.height) / 2;
+            text: root.zoom-percent + Strings.preview-percent-sign;
+            font-size: 11px;
+            color: Theme.foreground;
+        }
+    }
+}

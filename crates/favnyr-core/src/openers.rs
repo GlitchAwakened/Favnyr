@@ -97,6 +97,11 @@ pub struct Opener {
     /// default **within Favnyr** (double-click / Enter), without touching the OS.
     #[serde(default)]
     pub default_exts: Vec<String>,
+    /// THIS opener is the default within Favnyr for files without an
+    /// extension (`README`, `Makefile`, `.bashrc`…). Held by one opener at
+    /// most, like each of `default_exts`.
+    #[serde(default)]
+    pub default_no_ext: bool,
     /// Extensions (no dot, lowercase) **learned through use**: each time
     /// the opener is launched on a file, its extension is recorded here. Used
     /// to only offer, in the "Open with" flyout, programs that are ACTUALLY
@@ -458,6 +463,7 @@ impl OpenerStore {
             archive_dialog: false,
             args,
             default_exts: Vec::new(),
+            default_no_ext: false,
             used_exts: Vec::new(),
             use_count: 0,
             last_used: 0,
@@ -482,6 +488,7 @@ impl OpenerStore {
             archive_dialog: false,
             args: Vec::new(),
             default_exts: Vec::new(),
+            default_no_ext: false,
             used_exts: Vec::new(),
             use_count: 0,
             last_used: 0,
@@ -573,9 +580,10 @@ impl OpenerStore {
     }
 
     /// Duplicates opener `id`: the clone is inserted RIGHT AFTER the original,
-    /// with a new `id`, a usage counter reset to zero, and EMPTY `default_exts`
-    /// (only one "Favnyr default" opener per extension — the clone doesn't
-    /// steal the status). `used_exts` and `elevated` are kept. Returns the new
+    /// with a new `id`, a usage counter reset to zero, and no default status,
+    /// neither `default_exts` nor files without extension (only one "Favnyr
+    /// default" opener per extension: the clone doesn't steal the status).
+    /// `used_exts` and `elevated` are kept. Returns the new
     /// `id`. Used by the "Duplicate" button (e.g. same command as admin /
     /// non-admin).
     pub fn duplicate(&mut self, id: &str) -> Option<String> {
@@ -590,6 +598,7 @@ impl OpenerStore {
             archive_dialog: src.archive_dialog,
             args: src.args.clone(),
             default_exts: Vec::new(),
+            default_no_ext: false,
             used_exts: src.used_exts.clone(),
             use_count: 0,
             last_used: 0,
@@ -606,24 +615,6 @@ impl OpenerStore {
         let n = self.openers.len();
         self.openers.retain(|o| o.id != id);
         self.openers.len() != n
-    }
-
-    /// Moves opener `id` right BEFORE `before` (or to the end if `None`).
-    pub fn move_before(&mut self, id: &str, before: Option<&str>) -> bool {
-        let Some(pos) = self.openers.iter().position(|o| o.id == id) else {
-            return false;
-        };
-        let o = self.openers.remove(pos);
-        let at = match before {
-            Some(b) => self
-                .openers
-                .iter()
-                .position(|x| x.id == b)
-                .unwrap_or(self.openers.len()),
-            None => self.openers.len(),
-        };
-        self.openers.insert(at, o);
-        true
     }
 
     /// Increments the usage counter (called after a successful launch) and
@@ -648,10 +639,12 @@ impl OpenerStore {
     }
 
     /// Sets (or unsets) THIS opener as the Favnyr default for `ext`. Only one
-    /// opener per extension: `ext` is removed from all the others.
+    /// opener per extension: `ext` is removed from all the others. An empty
+    /// `ext` stands for files without an extension.
     pub fn set_default_ext(&mut self, id: &str, ext: &str, enabled: bool) {
         let ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
         if ext.is_empty() {
+            self.set_default_no_ext(id, enabled);
             return;
         }
         for o in self.openers.iter_mut() {
@@ -682,8 +675,25 @@ impl OpenerStore {
         }
     }
 
-    /// Opener set as the Favnyr default for `ext` (the first one found), if any.
+    /// Makes THIS opener the Favnyr default for files without an extension,
+    /// taking the status from the one that held it; or gives it up, leaving
+    /// the others alone.
+    pub fn set_default_no_ext(&mut self, id: &str, enabled: bool) {
+        for o in self.openers.iter_mut() {
+            if o.id == id {
+                o.default_no_ext = enabled;
+            } else if enabled {
+                o.default_no_ext = false;
+            }
+        }
+    }
+
+    /// Opener set as the Favnyr default for `ext` (the first one found), if
+    /// any. An empty `ext` asks for the default for files without extension.
     pub fn default_for(&self, ext: &str) -> Option<&Opener> {
+        if ext.is_empty() {
+            return self.openers.iter().find(|o| o.default_no_ext);
+        }
         let ext = ext.to_ascii_lowercase();
         self.openers
             .iter()
@@ -706,7 +716,8 @@ impl OpenerStore {
     /// **set** (`default_exts`) OR **already used** (`used_exts`) for this
     /// extension, sorted by recency (MRU). Avoids mixing in unrelated
     /// programs (e.g. a text editor offered for a `.mp4`). If `ext` is empty (file
-    /// with no extension), falls back to the global MRU.
+    /// with no extension), falls back to the global MRU, led by the default
+    /// for such files when there is one.
     ///
     /// An empty list is possible (extension never opened) → the GUI keeps the
     /// "Choose an application…" entry, which itself lists the programs
@@ -715,7 +726,13 @@ impl OpenerStore {
     pub fn suggested_for_ext(&self, ext: &str, limit: usize) -> Vec<&Opener> {
         let ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
         if ext.is_empty() {
-            return self.suggested(limit);
+            let mut v = self.suggested(limit);
+            if let Some(default) = self.default_for("") {
+                v.retain(|o| o.id != default.id);
+                v.insert(0, default);
+                v.truncate(limit);
+            }
+            return v;
         }
         let mut v: Vec<&Opener> = self
             .openers
@@ -833,6 +850,7 @@ mod tests {
             archive_dialog: false,
             args: vec![],
             default_exts: vec![],
+            default_no_ext: false,
             used_exts: vec![],
             use_count: 0,
             last_used: 0,
@@ -902,6 +920,7 @@ mod tests {
             archive_dialog: false,
             args: vec!["a".into(), "{dir}/{setname}.zip".into(), "{files}".into()],
             default_exts: vec![],
+            default_no_ext: false,
             used_exts: vec![],
             use_count: 0,
             last_used: 0,
@@ -974,6 +993,7 @@ mod tests {
             archive_dialog: false,
             args: vec!["a".into(), "{dir}/{dirname}.7z".into(), "{files}".into()],
             default_exts: vec![],
+            default_no_ext: false,
             used_exts: vec![],
             use_count: 0,
             last_used: 0,
@@ -1046,6 +1066,7 @@ mod tests {
                 "{names}".into(),
             ],
             default_exts: vec![],
+            default_no_ext: false,
             used_exts: vec![],
             use_count: 0,
             last_used: 0,
@@ -1145,6 +1166,47 @@ mod tests {
         assert!(d.default_exts.is_empty()); // doesn't steal the "default" status
         // The original keeps its default extension.
         assert_eq!(s.default_for("txt").map(|o| o.id.clone()), Some(a));
+    }
+
+    #[test]
+    fn one_opener_at_most_is_the_default_for_files_without_extension() {
+        let mut s = OpenerStore::default();
+        let editor = s.add("Editor01", "/bin/editor01", vec![]);
+        let viewer = s.add("Viewer01", "/bin/viewer01", vec![]);
+        s.set_default_ext(&editor, "txt", true);
+        assert!(s.default_for("").is_none());
+        // The route "Choose an application" takes: an empty extension.
+        s.set_default_ext(&viewer, "", true);
+        assert_eq!(
+            s.default_for("").map(|o| o.id.clone()),
+            Some(viewer.clone())
+        );
+        // Taken by another opener, it leaves the first one; its extensions stay.
+        s.set_default_no_ext(&editor, true);
+        assert_eq!(
+            s.default_for("").map(|o| o.id.clone()),
+            Some(editor.clone())
+        );
+        assert!(!s.get(&viewer).unwrap().default_no_ext);
+        assert_eq!(
+            s.default_for("txt").map(|o| o.id.clone()),
+            Some(editor.clone())
+        );
+        // Given up by an opener that does not hold it, nothing changes.
+        s.set_default_no_ext(&viewer, false);
+        assert_eq!(
+            s.default_for("").map(|o| o.id.clone()),
+            Some(editor.clone())
+        );
+        // It leads the suggestions for such a file, and a copy does not take it.
+        s.record_use(&viewer, None);
+        assert_eq!(s.suggested_for_ext("", 8)[0].id, editor);
+        let copy = s.duplicate(&editor).unwrap();
+        assert!(!s.get(&copy).unwrap().default_no_ext);
+        // Settings saved before the field existed read as "not the default".
+        let old: Opener =
+            toml::from_str("id = \"o1\"\nlabel = \"Old01\"\nprogram = \"/bin/old01\"").unwrap();
+        assert!(!old.default_no_ext);
     }
 
     #[test]
@@ -1263,16 +1325,6 @@ mod tests {
         // Re-editing to empty → no longer offered.
         s.set_used_exts(&a, &[]);
         assert!(s.suggested_for_ext("png", 8).is_empty());
-    }
-
-    #[test]
-    fn move_reorders() {
-        let mut s = OpenerStore::default();
-        let a = s.add("A", "/a", vec![]);
-        let b = s.add("B", "/b", vec![]);
-        s.move_before(&b, Some(&a)); // B before A
-        assert_eq!(s.openers[0].id, b);
-        assert_eq!(s.openers[1].id, a);
     }
 
     #[test]

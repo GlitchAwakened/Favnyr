@@ -75,8 +75,10 @@ enum ResultKind {
 type Deliveries = Arc<Mutex<Vec<(u64, ResultKind)>>>;
 type Persist = Rc<dyn Fn(Preference, Option<String>)>;
 type Notice = Rc<dyn Fn(&MainWindow, String)>;
+type PaintExtra = Box<dyn Fn(&Palette, bool)>;
 
 struct Controller {
+    paint_extra: Option<PaintExtra>,
     state: RefCell<State>,
     deliveries: Deliveries,
     persist: Persist,
@@ -112,8 +114,12 @@ fn index(preference: Preference) -> i32 {
 
 /// The appearance a preference resolves to, Auto following the desktop.
 fn scheme(window: &MainWindow, preference: Preference) -> Scheme {
+    resolve_scheme(preference, window.get_system_dark())
+}
+
+pub(crate) fn resolve_scheme(preference: Preference, system_dark: bool) -> Scheme {
     let dark = match preference {
-        Preference::Auto => window.get_system_dark(),
+        Preference::Auto => system_dark,
         Preference::Dark => true,
         Preference::Light => false,
     };
@@ -126,7 +132,11 @@ fn apply(window: &MainWindow, palette: &Palette, automatic: bool, custom: bool) 
     } else {
         index(palette.scheme.preference())
     });
-    let colors = window.global::<Theme>();
+    apply_colors(window.global::<Theme>(), palette, custom);
+}
+
+/// Apply a resolved palette without coupling it to an explorer window.
+pub(crate) fn apply_colors(colors: Theme<'_>, palette: &Palette, custom: bool) {
     colors.set_custom_palette(custom);
     colors.set_hidden_opacity(palette.hidden_opacity);
     colors.set_age_opacity(palette.age_opacity);
@@ -200,6 +210,7 @@ impl Controller {
         translate: fn(Lang, &str) -> String,
     ) -> Self {
         Self {
+            paint_extra: None,
             state: RefCell::new(State {
                 choice: Choice {
                     preference: config.theme,
@@ -232,7 +243,7 @@ impl Controller {
                 BuiltinTheme::from_id(state.painted().as_deref()).unwrap_or_default(),
             )
         };
-        apply(
+        self.paint_palette(
             window,
             &family.palette(scheme(window, preference)),
             preference == Preference::Auto,
@@ -250,13 +261,20 @@ impl Controller {
             (state.choice.preference, state.active.clone())
         };
         match palettes {
-            Some(palettes) => apply(
+            Some(palettes) => self.paint_palette(
                 window,
                 palettes.variant(scheme(window, preference)),
                 preference == Preference::Auto,
                 true,
             ),
             None => self.paint_builtin(window),
+        }
+    }
+
+    fn paint_palette(&self, window: &MainWindow, palette: &Palette, automatic: bool, custom: bool) {
+        apply(window, palette, automatic, custom);
+        if let Some(paint) = &self.paint_extra {
+            paint(palette, custom);
         }
     }
 
@@ -735,13 +753,11 @@ pub fn install(
     config: &Config,
     persist: impl Fn(Preference, Option<String>) + 'static,
     notice: impl Fn(&MainWindow, String) + 'static,
+    paint_extra: impl Fn(&Palette, bool) + 'static,
 ) {
-    let controller = Rc::new(Controller::new(
-        config,
-        Rc::new(persist),
-        Rc::new(notice),
-        i18n::tr,
-    ));
+    let mut controller = Controller::new(config, Rc::new(persist), Rc::new(notice), i18n::tr);
+    controller.paint_extra = Some(Box::new(paint_extra));
+    let controller = Rc::new(controller);
     connect(window, &controller);
     controller.paint_builtin(window);
     controller.labels(window);

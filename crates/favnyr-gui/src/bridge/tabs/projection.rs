@@ -13,7 +13,7 @@ use std::{
 #[derive(Debug, Clone, PartialEq)]
 struct Shape {
     mode: u8,
-    tabs: Vec<(TabId, PathBuf, Option<String>)>,
+    tabs: Vec<(TabId, PathBuf, Option<PathBuf>, Option<String>)>,
     groups: Vec<(String, String, bool)>,
 }
 
@@ -24,7 +24,14 @@ impl Shape {
             tabs: book
                 .tabs
                 .iter()
-                .map(|t| (t.id, t.current_path.clone(), t.tab_group_id.clone()))
+                .map(|t| {
+                    (
+                        t.id,
+                        t.current_path.clone(),
+                        t.preview_file.clone(),
+                        t.tab_group_id.clone(),
+                    )
+                })
                 .collect(),
             groups: book
                 .groups
@@ -125,9 +132,19 @@ impl Presentation {
                 }
                 while index < end {
                     if group.is_none_or(|g| !g.collapsed) {
-                        let title = tab_title(&book.tabs[index].current_path);
+                        // A preview is named by its file, a folder by itself.
+                        let tab = &book.tabs[index];
+                        let title =
+                            tab_title(tab.preview_file.as_deref().unwrap_or(&tab.current_path));
                         let extent = if mode == 0 {
-                            estimate_tab_width(&title)
+                            // The mark is drawn before the title, which keeps
+                            // the room it had.
+                            let mark = if tab.preview_file.is_some() {
+                                PREVIEW_MARK
+                            } else {
+                                0.0
+                            };
+                            (estimate_tab_width(&title) + mark).min(MAX_TAB_WIDTH)
                         } else {
                             VTAB_EXTENT
                         };
@@ -235,8 +252,14 @@ impl Presentation {
                     path: if entry.header {
                         "".into()
                     } else {
-                        tab.current_path.display().to_string().into()
+                        tab.preview_file
+                            .as_deref()
+                            .unwrap_or(&tab.current_path)
+                            .display()
+                            .to_string()
+                            .into()
                     },
+                    preview: !entry.header && tab.preview_file.is_some(),
                     width: entry.extent,
                     offset: entry.offset,
                     pad_lead: entry.pad_lead,
@@ -288,6 +311,7 @@ impl Presentation {
                 .map_or(-1, |i| i as i32),
             group_name: page.map_or("", |g| g.name.as_str()).into(),
             group_collapsed: page.is_some_and(|g| g.collapsed),
+            preview: book.active_preview().is_some(),
         }
     }
 
@@ -375,6 +399,22 @@ impl Presentation {
         target
     }
 
+    /// Logical index of the tab drawn at `position` along the bar, or `-1`
+    /// over a group header, a group's boundary gap, the pitch between two
+    /// entries or past the last one. A collapsed group only shows its header,
+    /// so none of its members can be hit.
+    pub(in crate::bridge) fn tab_at(&self, position: f32) -> i32 {
+        self.entries
+            .borrow()
+            .iter()
+            .find(|e| {
+                !e.header
+                    && position >= e.offset + e.pad_lead
+                    && position < e.offset + e.extent - e.pad_trail
+            })
+            .map_or(-1, |e| e.index as i32)
+    }
+
     /// Legacy receivers use only exterior gaps and cannot join a group.
     pub(in crate::bridge) fn gap(
         &self,
@@ -426,6 +466,17 @@ impl Presentation {
         } else {
             entry.index + usize::from(!before)
         };
+        // Released over itself, a dragged tab has not left its group, even on
+        // the trailing half of the group's last member, where any other tab
+        // would land just past the group.
+        let over_itself = !entry.header
+            && batch.is_some_and(|batch| {
+                batch.owner == book.identity
+                    && book
+                        .tabs
+                        .get(entry.index)
+                        .is_some_and(|tab| batch.ids.contains(&tab.id))
+            });
         let join = joins
             && entry.group.is_some()
             // A group cannot be dropped into itself, so hovering its own
@@ -436,7 +487,7 @@ impl Presentation {
             && if entry.header {
                 position >= entry.offset + 8.0 && position < entry.offset + entry.extent - 8.0
             } else {
-                !collapsed && gap >= entry.first && gap < entry.end
+                !collapsed && gap >= entry.first && (gap < entry.end || over_itself)
             };
         if join && entry.header {
             gap = entry.end;
@@ -510,8 +561,15 @@ pub(in crate::bridge) fn estimate_tab_width(title: &str) -> f32 {
     // padding-right 4 = 38 px.
     const CHROME: f32 = 38.0;
     // Design bounds (e.g. TabItem's min/max-width).
-    (CHROME + estimate_text_width(title)).clamp(90.0, 180.0)
+    (CHROME + estimate_text_width(title)).clamp(90.0, MAX_TAB_WIDTH)
 }
+
+/// Widest a tab is ever drawn; a longer title is elided.
+const MAX_TAB_WIDTH: f32 = 180.0;
+
+/// Room taken by the mark of a preview tab: a 12 px icon and the 6 px gap
+/// before the title. MUST == the preview mark of `TabItem`.
+const PREVIEW_MARK: f32 = 18.0;
 
 /// Imposed width of a group header, estimated from its name and the number of
 /// tabs it holds. A header carries no close button, so its floor is lower than
@@ -778,6 +836,40 @@ mod tests {
     }
 
     #[test]
+    fn only_a_drawn_tab_answers_the_hit_test() {
+        for mode in 0..=2 {
+            let mut book = sample(4, 0);
+            let id = book
+                .groups
+                .create(&mut book.tabs, &mut book.active, &[1, 2], "Group 01", 1)
+                .unwrap();
+            let projection = Presentation::default();
+            projection.update(&book, mode, &AnnotationStore::default());
+            let rows: Vec<_> = projection.model.iter().collect();
+            let middle = |row: &TabInfo| row.offset + row.width / 2.0;
+            // A plain tab and a group member each answer with their index.
+            assert_eq!(projection.tab_at(middle(&rows[0])), 0);
+            assert_eq!(projection.tab_at(middle(&rows[2])), 1);
+            assert_eq!(projection.tab_at(middle(&rows[4])), 3);
+            // The header, the pitch between two entries, a group's boundary
+            // gap and both ends of the bar name no tab.
+            assert!(rows[1].is_group);
+            assert_eq!(projection.tab_at(middle(&rows[1])), -1);
+            assert_eq!(projection.tab_at(rows[0].offset + rows[0].width + 1.0), -1);
+            assert_eq!(projection.tab_at(rows[3].offset + rows[3].width - 1.0), -1);
+            assert_eq!(projection.tab_at(-1.0), -1);
+            assert_eq!(projection.tab_at(rows[4].offset + rows[4].width), -1);
+            // Folded, the members are hidden and only the header remains.
+            book.groups.set_collapsed(&id, true).unwrap();
+            book.reconcile_selection();
+            projection.update(&book, mode, &AnnotationStore::default());
+            let header = projection.model.row_data(1).unwrap();
+            assert!(header.is_group);
+            assert_eq!(projection.tab_at(middle(&header)), -1);
+        }
+    }
+
+    #[test]
     fn external_drops_do_not_cut_groups_but_members_can_reorder_inside() {
         let mut book = sample(5, 0);
         book.groups
@@ -866,6 +958,29 @@ mod tests {
                     assert_eq!(other.index, free.index);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_tab_released_over_itself_stays_in_its_group() {
+        for mode in 0..=2 {
+            let mut book = super::super::tests::sample(4, 3);
+            let id = book
+                .groups
+                .create(&mut book.tabs, &mut book.active, &[1], "Group 01", 2)
+                .unwrap();
+            book.reset_selection();
+            let projection = Presentation::default();
+            projection.update(&book, mode, &AnnotationStore::default());
+            let batch = super::super::batch::Batch::capture(&book, 1, None).unwrap();
+            let member = projection.model.row_data(2).unwrap();
+            for position in [member.offset + 1.0, member.offset + member.width - 1.0] {
+                let own = projection.destination(&book, position, Some(&batch));
+                assert_eq!(own.group_id, id, "mode {mode}, position {position}");
+            }
+            // Past the group, the same tab leaves it.
+            let past = projection.destination(&book, 9999.0, Some(&batch));
+            assert!(past.group_id.is_empty());
         }
     }
 

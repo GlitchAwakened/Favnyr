@@ -129,6 +129,16 @@ pub fn ensure_dirs() -> std::io::Result<()> {
 /// necessarily separates the two names. Nothing is lost when it happens — the
 /// other name keeps the previous content — but the two stop tracking each other.
 pub fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+    write_atomic_with_permissions(path, contents, None)
+}
+
+/// Set explicit permissions before writing any content to the temporary file.
+/// Existing callers can retain their normal umask by passing no permissions.
+pub fn write_atomic_with_permissions(
+    path: &Path,
+    contents: &str,
+    permissions: Option<std::fs::Permissions>,
+) -> std::io::Result<()> {
     // A settings file is often a LINK into a dotfiles repository or a shared
     // folder. Writing used to follow that link and update what it points at; a
     // rename would instead take the link's place with a plain file, and the
@@ -157,6 +167,9 @@ pub fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
 
     let written = (|| -> std::io::Result<()> {
         let mut file = std::fs::File::create(&tmp)?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
         file.write_all(contents.as_bytes())?;
         // Pushing the bytes to the device before the rename publishes them is
         // what makes the result survive a power cut. Best effort, though: some

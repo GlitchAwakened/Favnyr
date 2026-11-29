@@ -1,0 +1,261 @@
+// Favorite dialogs shared by the explorer and selection windows.
+import { VerticalBox, HorizontalBox } from "std-widgets.slint";
+import { Button, ComboBox } from "widgets.slint";
+import { EditLineEdit } from "controls.slint";
+import { Strings } from "strings.slint";
+import { Theme } from "theme.slint";
+
+export component FavoriteNameDialog inherits Rectangle {
+    in property <bool> fav-name-rename;
+    in-out property <string> fav-name-value;
+    in property <bool> fav-name-invalid;
+    in-out property <bool> fav-name-focus-armed;
+    in property <bool> exit-warning-open;
+    callback fav-name-check(string);
+    callback fav-name-confirm();
+    callback cancelled();
+    width: 460px;
+    height: 196px;
+    background: Theme.background;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Theme.border;
+    drop-shadow-blur: 24px;
+    drop-shadow-color: Theme.shadow.with-alpha(0.35);
+    drop-shadow-offset-y: 6px;
+
+    Timer {
+        interval: 1ms;
+        running: root.fav-name-focus-armed && !root.exit-warning-open;
+        triggered => {
+            favname-edit.focus();
+            // Keep the caret at the end without selecting the name.
+            favname-edit.set-selection-offsets(99999, 99999);
+            root.fav-name-focus-armed = false;
+        }
+    }
+
+    FocusScope {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        key-pressed(event) => {
+            if !root.exit-warning-open && event.text == Key.Escape { root.cancelled(); return accept; }
+            reject
+        }
+        VerticalBox {
+            padding: 18px;
+            spacing: 10px;
+            Text {
+                text: root.fav-name-rename ? Strings.fav-rename : Strings.fav-new-container;
+                font-size: 16px;
+                font-weight: 700;
+                color: Theme.foreground;
+            }
+            favname-edit := EditLineEdit {
+                placeholder-text: Strings.create-placeholder;
+                text <=> root.fav-name-value;
+                edited(t) => { root.fav-name-check(t); }
+                accepted(t) => {
+                    if (!root.fav-name-invalid && t != "") { root.fav-name-confirm(); }
+                }
+            }
+            Rectangle { vertical-stretch: 1; }
+            HorizontalBox {
+                padding: 0px;
+                Rectangle { horizontal-stretch: 1; }
+                Button {
+                    text: Strings.btn-cancel;
+                    clicked => { root.cancelled(); }
+                }
+                Button {
+                    text: root.fav-name-rename ? Strings.rename-confirm : Strings.create-confirm;
+                    primary: true;
+                    enabled: !root.fav-name-invalid && root.fav-name-value != "";
+                    clicked => { root.fav-name-confirm(); }
+                }
+            }
+        }
+    }
+}
+
+export component FavoriteSaveDialog inherits Rectangle {
+    in property <bool> exit-warning-open;
+    in property <bool> busy;
+    in property <string> fav-save-target;
+    in property <bool> fav-save-multi;
+    in-out property <string> fav-save-alias;
+    in property <[string]> fav-container-labels;
+    in-out property <int> fav-container-index;
+    callback fav-save-commit(string, int);
+    callback new-container(int);
+    callback cancelled();
+    width: 460px;
+    height: 300px;
+    background: Theme.background;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Theme.border;
+    drop-shadow-blur: 24px;
+    drop-shadow-color: Theme.shadow.with-alpha(0.35);
+    drop-shadow-offset-y: 6px;
+    FocusScope {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        key-pressed(event) => {
+            if !root.exit-warning-open && event.text == Key.Escape { root.cancelled(); return accept; }
+            reject
+        }
+        VerticalBox {
+            padding: 18px;
+            spacing: 10px;
+            Text {
+                text: Strings.fav-popup-title;
+                font-size: 16px;
+                font-weight: 700;
+                color: Theme.foreground;
+            }
+            // Target (path, or "N items").
+            Text {
+                text: root.fav-save-target;
+                color: Theme.foreground.with-alpha(0.7);
+                font-size: 12px;
+                overflow: elide;
+            }
+            // Alias (single item).
+            if !root.fav-save-multi : Text {
+                text: Strings.fav-popup-alias;
+                font-size: 10px;
+                font-weight: 600;
+                letter-spacing: 0.3px;
+                color: Theme.foreground.with-alpha(0.55);
+            }
+            if !root.fav-save-multi : fav-save-alias-edit := EditLineEdit {
+                text <=> root.fav-save-alias;
+            }
+            // Target container.
+            Text {
+                text: Strings.fav-popup-container;
+                font-size: 10px;
+                font-weight: 600;
+                letter-spacing: 0.3px;
+                color: Theme.foreground.with-alpha(0.55);
+            }
+            HorizontalBox {
+                padding: 0px;
+                spacing: 8px;
+                ComboBox {
+                    model: root.fav-container-labels;
+                    current-index <=> root.fav-container-index;
+                    horizontal-stretch: 1;
+                    enabled: !root.busy;
+                }
+                Button {
+                    text: Strings.fav-popup-new;
+                    enabled: !root.busy;
+                    clicked => {
+                        root.new-container(root.fav-container-index);
+                    }
+                }
+            }
+            Rectangle { vertical-stretch: 1; }
+            HorizontalBox {
+                padding: 0px;
+                Rectangle { horizontal-stretch: 1; }
+                Button {
+                    text: Strings.btn-cancel;
+                    clicked => { root.cancelled(); }
+                }
+                Button {
+                    text: Strings.fav-save;
+                    primary: true;
+                    enabled: !root.busy && (root.fav-save-multi || root.fav-save-alias != "");
+                    clicked => {
+                        root.fav-save-commit(root.fav-save-alias, root.fav-container-index);
+                        root.cancelled();
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component FavoriteContainerDialog inherits Rectangle {
+    in-out property <string> fav-newc-name;
+    in-out property <int> fav-newc-parent-index;
+    in-out property <bool> fav-newc-focus-armed;
+    in property <bool> exit-warning-open;
+    in property <[string]> fav-container-labels;
+    callback fav-save-new-container(string, int);
+    callback cancelled();
+    width: 420px;
+    height: 210px;
+    background: Theme.background;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Theme.border;
+    drop-shadow-blur: 24px;
+    drop-shadow-color: Theme.shadow.with-alpha(0.35);
+    drop-shadow-offset-y: 6px;
+    Timer {
+        interval: 1ms;
+        running: root.fav-newc-focus-armed && !root.exit-warning-open;
+        triggered => {
+            fav-newc-edit.focus();
+            fav-newc-edit.set-selection-offsets(0, 99999);
+            root.fav-newc-focus-armed = false;
+        }
+    }
+    FocusScope {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        key-pressed(event) => {
+            if !root.exit-warning-open && event.text == Key.Escape { root.cancelled(); return accept; }
+            reject
+        }
+        VerticalBox {
+            padding: 18px;
+            spacing: 10px;
+            Text {
+                text: Strings.fav-new-container;
+                font-size: 16px;
+                font-weight: 700;
+                color: Theme.foreground;
+            }
+            fav-newc-edit := EditLineEdit {
+                text <=> root.fav-newc-name;
+                accepted(t) => {
+                    if (t != "") {
+                        root.fav-save-new-container(t, root.fav-newc-parent-index);
+                        root.cancelled();
+                    }
+                }
+            }
+            Text {
+                text: Strings.fav-popup-parent;
+                font-size: 10px;
+                font-weight: 600;
+                letter-spacing: 0.3px;
+                color: Theme.foreground.with-alpha(0.55);
+            }
+            ComboBox {
+                model: root.fav-container-labels;
+                current-index <=> root.fav-newc-parent-index;
+            }
+            Rectangle { vertical-stretch: 1; }
+            HorizontalBox {
+                padding: 0px;
+                Rectangle { horizontal-stretch: 1; }
+                Button {
+                    text: Strings.btn-cancel;
+                    clicked => { root.cancelled(); }
+                }
+                Button {
+                    text: Strings.fav-save;
+                    primary: true;
+                    enabled: root.fav-newc-name != "";
+                    clicked => {
+                        root.fav-save-new-container(root.fav-newc-name, root.fav-newc-parent-index);
+                        root.cancelled();
+                    }
+                }
+            }
+        }
+    }
+}

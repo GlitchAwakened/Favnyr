@@ -30,9 +30,9 @@ mod test_support;
 pub use audio::from_audio;
 pub use decode::from_encoded;
 pub use images::{from_image, image_meta, is_image_preview_extension};
-pub use pdf::from_pdf;
+pub use pdf::{from_pdf, from_pdf_page, pdf_page_count};
 pub use tools::SEVEN_ZIP_PROGRAMS;
-pub use video::from_video;
+pub use video::{from_video, video_duration_secs};
 
 /// Extensions whose generic-file rows can request a model thumbnail.
 /// Shared with the GUI so preview scheduling and row geometry stay aligned.

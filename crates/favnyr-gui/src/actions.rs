@@ -61,10 +61,19 @@ fn with_clipboard<R>(
     })
 }
 
-// Reading the clipboard used to live here, for the URL bar's "Paste". That
-// menu now goes through the field's own paste, which drops the text at the
-// caret instead of replacing the whole line — so nothing reads the clipboard
-// from this side any more. Writing it still does, just below.
+/// Text held by the clipboard, `None` when it holds none, or only blanks.
+/// Text fields paste through their own handling, which drops the text at the
+/// caret; this serves pasting into a folder, which turns it into a file.
+pub fn clipboard_text() -> Option<String> {
+    match with_clipboard(|c| c.get_text()) {
+        Ok(text) if !text.trim().is_empty() => Some(text),
+        Ok(_) => None,
+        Err(err) => {
+            debug!(error = %err, "no text in the clipboard");
+            None
+        }
+    }
+}
 
 /// Pushes `text` into the clipboard.
 pub fn copy_to_clipboard(text: &str) -> Result<()> {
@@ -407,6 +416,17 @@ pub fn open_path(path: &Path) -> Result<Option<WatchedLaunch>> {
         .map_err(|e| anyhow!("opening {}: {e}", path.display()))
 }
 
+/// Hands an address Favnyr cannot reach to whatever the desktop registered
+/// for its scheme, `smb://…` and the like.
+///
+/// Kept apart from [`open_path`]: such an address is not a path, nothing here
+/// may treat it as one, and none of the checks that function makes on a file
+/// apply to it.
+pub fn open_uri(uri: &str) -> Result<()> {
+    info!(uri, "hand over to the desktop");
+    open::that_detached(uri).map_err(|e| anyhow!("opening {uri}: {e}"))
+}
+
 /// Opens the **parent** folder of `path` and, if possible, **selects**
 /// the item (Windows: `explorer /select,`). If `path` is a folder, it's
 /// opened directly.
@@ -446,6 +466,13 @@ pub fn open_parent(path: &Path) -> Result<()> {
         info!(target = %target.display(), "opening parent folder");
         open::that_detached(&target).map_err(|e| anyhow!("opening {}: {e}", target.display()))
     }
+}
+
+/// Opens a web address in the user's default browser, through the same
+/// system handler as files (ShellExecute on Windows, xdg-open on Linux).
+pub fn open_web_address(address: &str) -> Result<()> {
+    info!(%address, "opening web address");
+    open::that_detached(address).map_err(|e| anyhow!("opening {address}: {e}"))
 }
 
 /// Launches an **opener** ("Open with") on `paths`, detached and WITHOUT a shell
@@ -707,7 +734,7 @@ impl WatchedLaunch {
 /// single failure into forty entries for anything reading the file. The
 /// newlines become separators and the whole is capped, since the detail
 /// beyond the last few lines has never explained anything.
-fn one_line(message: &str) -> String {
+pub(crate) fn one_line(message: &str) -> String {
     const MAX: usize = 400;
     let mut flat = message
         .lines()
@@ -880,37 +907,11 @@ fn win_append_arg(cmd: &mut String, arg: &str) {
     }
 }
 
-/// Opens the OS's native **"Open with"** picker for `path`.
-///
-/// Windows: standard Shell dialog ("How do you want to open this
-/// file?") via `rundll32 shell32.dll,OpenAs_RunDLL <path>`. The path is
-/// passed as a **raw argument** (`raw_arg`) to prevent `std` from wrapping it
-/// in quotes — `OpenAs_RunDLL` takes the entire rest of the command line
-/// as-is (quotes would break opening paths containing spaces).
-///
-/// Other OSes: not supported (no universal picker) — the corresponding
-/// menu entry is hidden outside Windows.
-#[cfg(windows)]
-pub fn open_with(path: &Path) -> Result<()> {
-    use std::os::windows::process::CommandExt;
-    info!(path = %path.display(), "open-with dialog");
-    Command::new("rundll32.exe")
-        .raw_arg(format!("shell32.dll,OpenAs_RunDLL {}", path.display()))
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| anyhow!("spawn rundll32 (open with): {e}"))
-}
-#[cfg(not(windows))]
-pub fn open_with(_path: &Path) -> Result<()> {
-    Err(anyhow!("\"Open with\" is not supported on this platform"))
-}
-
 /// Shows Windows' **native properties dialog** for `path` (General /
 /// Security / Details / Previous Versions tabs…). Via `ShellExecuteExW`
 /// with the "properties" verb and `SEE_MASK_INVOKEIDLIST`. A direct FFI to
-/// shell32 avoids an extra dependency. Only exists on Windows:
-/// other OSes have no portable native properties dialog → the caller
-/// falls back to the custom properties panel.
+/// shell32 avoids an extra dependency. The call returns at once, so it runs
+/// on the UI thread; a failure lets the caller show its own panel.
 #[cfg(windows)]
 pub fn show_native_properties(path: &Path) -> Result<()> {
     use std::ffi::OsStr;
@@ -996,59 +997,190 @@ fn dbus_file_uri(path: &Path) -> String {
     uri
 }
 
-/// True if a file manager exposing `org.freedesktop.FileManager1`
-/// is reachable (already running or activatable on demand via D-Bus). A
-/// **fast** check (~6 ms measured) that queries the bus daemon itself — definitely
-/// not `ShowItemProperties`, which only returns once the dialog is closed.
-#[cfg(all(unix, not(target_os = "macos")))]
-fn file_manager1_available() -> bool {
-    // `ListActivatableNames` covers installed handlers (`.service`
-    // file), `ListNames` those already running.
-    ["ListActivatableNames", "ListNames"].iter().any(|method| {
-        Command::new("gdbus")
-            .args([
-                "call",
-                "--session",
-                "--dest",
-                "org.freedesktop.DBus",
-                "--object-path",
-                "/org/freedesktop/DBus",
-                "--method",
-            ])
-            .arg(format!("org.freedesktop.DBus.{method}"))
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .is_some_and(|out| {
-                String::from_utf8_lossy(&out.stdout).contains("org.freedesktop.FileManager1")
-            })
-    })
+/// Executable names of the file managers whose `ShowItemProperties` opens a
+/// real properties dialog, compared without regard to case.
+///
+/// The request is only handed to these. Another handler may answer it by
+/// opening a browsing window or by rejecting it, and once the request is sent
+/// nothing tells which: the method returns no result, some handlers only reply
+/// once their dialog is closed, and the windows of other programs cannot be
+/// observed. A handler missing from this list gets Favnyr's own panel, which
+/// is never the wrong window.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+const PROPERTIES_DIALOG_PROGRAMS: &[&str] = &[
+    "nautilus",
+    "dolphin",
+    // The browser and the desktop process of the same file manager both try
+    // to own the name, whichever starts first gets it.
+    "nemo",
+    "nemo-desktop",
+    "thunar",
+    "pcmanfm-qt",
+];
+
+/// True when `program` is known to answer `ShowItemProperties` with a real
+/// properties dialog.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn shows_properties_dialog(program: &str) -> bool {
+    PROPERTIES_DIALOG_PROGRAMS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(program))
 }
 
-/// **Desktop-native** properties dialog on Linux, via the freedesktop
-/// interface `org.freedesktop.FileManager1.ShowItemProperties` — implemented
-/// by the file managers of the common desktops (KDE, GNOME, Cinnamon, MATE…). We go
-/// through `gdbus` (glib2, present on all common desktops): **no
-/// dependency added**, compliant with the cargo-deny policy.
+/// Name of the program behind an executable path or an `argv[0]`.
 ///
-/// Two EMPIRICALLY VERIFIED constraints dictate this design:
-///  - the call **blocks until the dialog closes** (observed with
-///    Dolphin) → the process is launched without waiting for it, and a detached
-///    thread reaps it (no zombie, no UI freeze);
-///  - no handler is guaranteed (minimal session, bare WM) → a fast
-///    pre-check, and `Err` otherwise so the caller falls back to the internal panel.
+/// Some distributions wrap their programs in a launcher script: the real
+/// binary then runs as `.name-wrapped`, with more `_` or `-wrapped` suffixes
+/// when wrapped again. A binary replaced while running reads as
+/// `path (deleted)`. Both decorations are removed.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn program_name(raw: &str) -> &str {
+    let raw = raw.strip_suffix(" (deleted)").unwrap_or(raw);
+    let mut name = raw
+        .rsplit('/')
+        .next()
+        .unwrap_or(raw)
+        .trim_start_matches('.');
+    loop {
+        let trimmed = name.trim_end_matches('_');
+        match trimmed.strip_suffix("-wrapped") {
+            Some(inner) => name = inner,
+            None => return trimmed,
+        }
+    }
+}
+
+/// The number in a `gdbus` reply such as `(uint32 4321,)`.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn uint32_reply(reply: &str) -> Option<u32> {
+    let rest = reply.split_once("uint32")?.1.trim_start();
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+/// The well-known name, written as a GVariant string for `gdbus`.
+#[cfg(all(unix, not(target_os = "macos")))]
+const FILE_MANAGER1_ARG: &str = "\"org.freedesktop.FileManager1\"";
+
+/// Seconds allowed for the bus to start the file manager service. This leaves
+/// room for a cold start on a slow disk, while a service that never claims its
+/// name would otherwise hold the request for the bus's own activation delay.
+/// Expiring here sends nothing, so the panel opens and no dialog can follow.
+#[cfg(all(unix, not(target_os = "macos")))]
+const FILE_MANAGER_START_SECS: u32 = 5;
+
+/// Calls a method of the session bus itself. `None` when the call fails,
+/// including when `gdbus` is missing.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn bus_daemon_call(method: &str, args: &[&str], timeout_secs: u32) -> Option<String> {
+    Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.DBus",
+            "--object-path",
+            "/org/freedesktop/DBus",
+            "--timeout",
+        ])
+        .arg(timeout_secs.to_string())
+        .arg("--method")
+        .arg(format!("org.freedesktop.DBus.{method}"))
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Process ID of the program that currently owns `org.freedesktop.FileManager1`.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn file_manager1_owner() -> Option<u32> {
+    bus_daemon_call("GetConnectionUnixProcessID", &[FILE_MANAGER1_ARG], 2)
+        .as_deref()
+        .and_then(uint32_reply)
+}
+
+/// Process ID of the program that answers `org.freedesktop.FileManager1`,
+/// started first when nothing owns the name yet.
+///
+/// Starting it calls none of its methods: the bus runs the command declared by
+/// the service, which file managers use to start without opening a window.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn file_manager1_pid() -> Option<u32> {
+    if let Some(pid) = file_manager1_owner() {
+        return Some(pid);
+    }
+    // An error means no service declares the name, a timeout that it did not
+    // come up in time. Either way nothing has been asked of it.
+    bus_daemon_call(
+        "StartServiceByName",
+        &[FILE_MANAGER1_ARG, "0"],
+        FILE_MANAGER_START_SECS,
+    )?;
+    file_manager1_owner()
+}
+
+/// The names process `pid` goes by: its executable and its `argv[0]`.
+/// The executable may be unreadable, and a wrapper may have set `argv[0]` to
+/// the name the program was started under, so both are kept.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn process_names(pid: u32) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+        names.push(program_name(&exe.to_string_lossy()).to_owned());
+    }
+    if let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+        let argv0 = cmdline.split(|&b| b == 0).next().unwrap_or_default();
+        names.push(program_name(&String::from_utf8_lossy(argv0)).to_owned());
+    }
+    names.retain(|name| !name.is_empty());
+    names
+}
+
+/// The file manager that will answer `ShowItemProperties` with a real dialog,
+/// by program name, or the reason there is none.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn properties_dialog_handler() -> Result<String> {
+    let pid = file_manager1_pid()
+        .ok_or_else(|| anyhow!("no program answers org.freedesktop.FileManager1"))?;
+    let names = process_names(pid);
+    if let Some(name) = names.iter().find(|name| shows_properties_dialog(name)) {
+        return Ok(name.clone());
+    }
+    // Info rather than debug: this line names the program to look at when
+    // the built-in panel shows up where a desktop dialog was expected.
+    info!(pid, programs = ?names,
+        "FileManager1 handler not known to show properties, using the built-in panel");
+    Err(anyhow!(
+        "org.freedesktop.FileManager1 is answered by {names:?}, not known to show properties"
+    ))
+}
+
+/// Desktop properties dialog on Linux, through the freedesktop interface
+/// `org.freedesktop.FileManager1.ShowItemProperties`. It goes through `gdbus`,
+/// shipped with GLib on the common desktops, rather than a new dependency.
+///
+/// The decision is taken before the request is sent, never after: only a
+/// file manager known to answer with a real dialog receives it. `Err` means
+/// nothing was sent and the caller shows its own panel. Once the request is
+/// sent the result is `Ok` whatever happens next, because the reply proves
+/// nothing: some handlers reply at once, others only when their dialog closes.
+///
+/// Blocking: the file manager may have to be started first, and the reply can
+/// wait for its dialog to close. Call it off the UI thread.
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn show_native_properties(path: &Path) -> Result<()> {
-    if !file_manager1_available() {
-        return Err(anyhow!(
-            "org.freedesktop.FileManager1 unavailable (no desktop file manager)"
-        ));
-    }
-    // GVariant literal: array of URIs (the URI is percent-encoded → safe within
-    // quotes), then the startup identifier, empty.
+    let program = properties_dialog_handler()?;
+    // GVariant literal: array of URIs (the URI is percent-encoded, so safe
+    // within quotes), then the startup identifier, empty.
     let uris = format!("[\"{}\"]", dbus_file_uri(path));
-    info!(path = %path.display(), "native properties dialog (FileManager1)");
-    let child = Command::new("gdbus")
+    info!(path = %path.display(), %program, "native properties dialog (FileManager1)");
+    let mut child = Command::new("gdbus")
         .args([
             "call",
             "--session",
@@ -1066,12 +1198,15 @@ pub fn show_native_properties(path: &Path) -> Result<()> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| anyhow!("spawning gdbus (properties): {e}"))?;
-    // The child lives as long as the dialog is open: we reap it separately
-    // to avoid leaving a zombie, without ever blocking the UI thread.
-    std::thread::spawn(move || {
-        let mut child = child;
-        let _ = child.wait();
-    });
+    // The reply carries no outcome worth acting on: the process is only
+    // reaped, so that it does not linger as a zombie.
+    match child.wait() {
+        Ok(status) if !status.success() => {
+            debug!(%status, "FileManager1 replied with an error after the request was sent");
+        }
+        Ok(_) => {}
+        Err(err) => debug!(error = %err, "waiting for gdbus (properties) failed"),
+    }
     Ok(())
 }
 
@@ -1303,7 +1438,7 @@ pub fn detected_terminals() -> Vec<String> {
 /// A terminal chosen by browsing for it is a full path, and that path must
 /// still lead to a file: this is what notices one uninstalled since.
 #[cfg(not(windows))]
-fn terminal_is_available(program: &str) -> bool {
+pub(crate) fn terminal_is_available(program: &str) -> bool {
     if program.contains('/') {
         Path::new(program).is_file()
     } else {
@@ -1315,9 +1450,18 @@ fn terminal_is_available(program: &str) -> bool {
 /// The list only offers terminals the system provides, so such a name is
 /// taken on trust and a launch that fails falls back as it always did.
 #[cfg(windows)]
-fn terminal_is_available(program: &str) -> bool {
+pub(crate) fn terminal_is_available(program: &str) -> bool {
     let path = Path::new(program);
     !path.is_absolute() || path.is_file()
+}
+
+/// Short name of a terminal for a menu: the program without its folder or
+/// extension, the whole path being far longer than a menu row.
+pub(crate) fn terminal_name(program: &str) -> String {
+    Path::new(program)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| program.to_owned())
 }
 
 // ----- Internal helpers (Linux only) -----
@@ -1557,7 +1701,7 @@ fn ffmpeg_version() -> Option<String> {
 /// Is Favnyr running inside a **Flatpak** sandbox? Optional tools are then
 /// resolved inside its runtime rather than from the host.
 #[cfg(not(windows))]
-fn in_flatpak() -> bool {
+pub(crate) fn in_flatpak() -> bool {
     std::env::var_os("FLATPAK_ID").is_some() || Path::new("/.flatpak-info").exists()
 }
 
@@ -1743,6 +1887,56 @@ mod image_activation_tests {
             b'g' as u16,
         ]);
         assert!(photos_gallery_target(std::path::Path::new(&invalid)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod native_properties_tests {
+    use super::{PROPERTIES_DIALOG_PROGRAMS, program_name, shows_properties_dialog, uint32_reply};
+
+    #[test]
+    fn the_owner_process_id_is_read_from_the_bus_reply() {
+        assert_eq!(uint32_reply("(uint32 4321,)\n"), Some(4321));
+        assert_eq!(uint32_reply("(uint32 2,)"), Some(2));
+        assert_eq!(uint32_reply(""), None);
+        assert_eq!(uint32_reply("('text',)"), None);
+        assert_eq!(uint32_reply("(uint32 ,)"), None);
+    }
+
+    #[test]
+    fn a_program_is_named_without_its_folder_or_wrapper() {
+        assert_eq!(program_name("/usr/bin/app01"), "app01");
+        assert_eq!(program_name("app01"), "app01");
+        assert_eq!(
+            program_name("/store/0000-app01/bin/.app01-wrapped"),
+            "app01"
+        );
+        assert_eq!(
+            program_name("/store/0000-app01/bin/.app01-wrapped_"),
+            "app01"
+        );
+        assert_eq!(program_name(".app01-wrapped-wrapped"), "app01");
+        assert_eq!(program_name("/usr/bin/app01 (deleted)"), "app01");
+        // A hyphen inside the name itself is part of it.
+        assert_eq!(program_name("/usr/bin/app01-qt"), "app01-qt");
+        assert_eq!(program_name(""), "");
+    }
+
+    #[test]
+    fn only_known_file_managers_receive_the_request() {
+        for known in PROPERTIES_DIALOG_PROGRAMS {
+            assert!(shows_properties_dialog(known), "{known}");
+            // Executable names differ in case between distributions.
+            assert!(shows_properties_dialog(&known.to_uppercase()), "{known}");
+            // A wrapped build is still the same file manager.
+            let wrapped = format!("/store/0000-pkg/bin/.{known}-wrapped");
+            assert!(shows_properties_dialog(program_name(&wrapped)), "{wrapped}");
+        }
+        // A relay that only opens a browsing window, or an unreadable name,
+        // gets the built-in panel.
+        assert!(!shows_properties_dialog("folder-relay"));
+        assert!(!shows_properties_dialog("files-applet"));
+        assert!(!shows_properties_dialog(""));
     }
 }
 

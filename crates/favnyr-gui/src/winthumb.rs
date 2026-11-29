@@ -66,10 +66,16 @@ pub fn shell_thumbnail(path: &Path, max_px: u32) -> Option<Thumbnail> {
 }
 
 /// **PDF** thumbnail via the PDF engine built into Windows (WinRT
-/// `Windows.Data.Pdf`) — renders the 1st page in memory (PNG/BMP) then decodes
-/// it (`image`). Standalone: does not depend on any PDF reader or external
-/// binary. `None` on failure.
+/// `Windows.Data.Pdf`), from its 1st page. Standalone: does not depend on any
+/// PDF reader or external binary. `None` on failure.
 pub fn pdf_thumbnail(path: &Path, max_px: u32) -> Option<Thumbnail> {
+    pdf_page(path, 0, max_px).map(|(thumbnail, _)| thumbnail)
+}
+
+/// Renders page `index` of a PDF, counted from 0, in memory (PNG/BMP) then
+/// decodes it (`image`). Returns the page with the document's page count.
+/// `None` for a page past the end, as for any other failure.
+pub fn pdf_page(path: &Path, index: u32, max_px: u32) -> Option<(Thumbnail, u32)> {
     if !path.is_file() {
         return None;
     }
@@ -82,10 +88,11 @@ pub fn pdf_thumbnail(path: &Path, max_px: u32) -> Option<Thumbnail> {
             .join()
             .ok()?;
         let doc = PdfDocument::LoadFromFileAsync(&file).ok()?.join().ok()?;
-        if doc.PageCount().ok()? == 0 {
+        let count = doc.PageCount().ok()?;
+        if index >= count {
             return None;
         }
-        let page = doc.GetPage(0).ok()?;
+        let page = doc.GetPage(index).ok()?;
         let stream = InMemoryRandomAccessStream::new().ok()?;
         let opts = PdfPageRenderOptions::new().ok()?;
         let _ = opts.SetDestinationWidth(max_px);
@@ -103,6 +110,6 @@ pub fn pdf_thumbnail(path: &Path, max_px: u32) -> Option<Thumbnail> {
         reader.LoadAsync(size as u32).ok()?.join().ok()?;
         let mut buf = vec![0u8; size as usize];
         reader.ReadBytes(&mut buf).ok()?;
-        from_encoded(&buf, max_px)
+        from_encoded(&buf, max_px).map(|thumbnail| (thumbnail, count))
     }
 }

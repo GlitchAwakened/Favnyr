@@ -189,10 +189,8 @@ export global CtxNav {
         // Recorded for the entry's OWN level, even when navigation is currently
         // a level deeper. Hovering a row that opens a flyout takes the level to
         // 2; moving on to a neighbour of the parent menu must still move the
-        // mark, because the flyout closes a moment later and hands the level
-        // back — and the mark would then point at the row that opened it, which
-        // would light up again behind the pointer and stay lit, no further
-        // hover being due to correct it.
+        // mark so that when the flyout hands navigation back, the mark is
+        // already on the newly hovered row.
         //
         // Unlike `offer`, which answers a poll and must only be answered by the
         // level being navigated, the pointer is authoritative: wherever it is
@@ -278,6 +276,36 @@ export global Dismiss {
 /// was already there.
 export global WindowFocus {
     in-out property <int> activations: 0;
+}
+
+/// Effective keyboard shortcuts of the view's navigation buttons, as display
+/// labels, empty when the action has no shortcut. Independent properties, so
+/// each button only depends on its own label, and set by Rust whenever the
+/// shortcuts or the language change.
+export global NavKeys {
+    in-out property <string> back;
+    in-out property <string> forward;
+    in-out property <string> parent;
+    in-out property <string> refresh;
+    // Fixed keys of a document preview, named as the keyboard prints them.
+    in-out property <string> page-up;
+    in-out property <string> page-down;
+    // Search in the text of a preview, previous and next file, as bound.
+    in-out property <string> find;
+    in-out property <string> prev-file;
+    in-out property <string> next-file;
+    // View options and the tab bar, which announce their key the same way.
+    // Held here rather than written into a label: the user may rebind any of
+    // them, and a label repeating a default would then be wrong.
+    in-out property <string> hidden;
+    in-out property <string> new-tab;
+    in-out property <string> group;
+
+    /// A button hint followed by its shortcut in parentheses, or alone when
+    /// the action has none.
+    public pure function hint(text: string, keys: string) -> string {
+        return keys == "" ? text : text + " (" + keys + ")";
+    }
 }
 
 /// Resolves editing keys with the configured fallback, without changing typed text.

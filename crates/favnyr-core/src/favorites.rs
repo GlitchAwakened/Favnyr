@@ -183,20 +183,6 @@ impl FavStore {
         }
     }
 
-    /// Changes the path of a **favorite** (no effect on a container).
-    pub fn set_path(&mut self, id: &str, new_path: &str) -> bool {
-        if let Some(n) = self
-            .nodes
-            .iter_mut()
-            .find(|n| n.id == id && n.path.is_some())
-        {
-            n.path = Some(new_path.to_string());
-            true
-        } else {
-            false
-        }
-    }
-
     /// Carries every favorite targeting an item in a renamed directory tree
     /// to its new path. A default label attached directly to the renamed item
     /// follows its new file name, while custom aliases and descendant labels

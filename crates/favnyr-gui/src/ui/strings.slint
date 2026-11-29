@@ -4,6 +4,21 @@
 // Globals are shared by the components of one window, with independent instances
 // for other windows. Rust updates them together when the language changes.
 export global Strings {
+    in-out property <string> portal-title;
+    in-out property <string> portal-label;
+    in-out property <string> portal-hint-prefix;
+    in-out property <string> portal-hint;
+    in-out property <string> portal-ready;
+    in-out property <string> portal-enabled;
+    in-out property <string> portal-missing;
+    in-out property <string> portal-external;
+    in-out property <string> portal-unsupported;
+    in-out property <string> portal-failed;
+    in-out property <string> picker-favorites-empty;
+    in-out property <string> picker-search;
+    in-out property <string> picker-loading;
+    in-out property <string> picker-multiple;
+    in-out property <string> picker-replace;
     in-out property <string> bulk-title;
     in-out property <string> bulk-options;
     in-out property <string> bulk-preview;
@@ -52,6 +67,14 @@ export global Strings {
     in-out property <string> archive-password-hint;
     in-out property <string> archive-password-toggle;
     in-out property <string> archive-tar-hint;
+    in-out property <string> archive-advanced;          // folded section of the compress popup
+    in-out property <string> archive-keep-links;        // store symbolic links as links
+    in-out property <string> archive-keep-links-hint;   // only a TAR holds links
+    in-out property <string> archive-shared;            // include files open elsewhere
+    in-out property <string> archive-volumes;           // split into volumes
+    in-out property <string> archive-volume-none;       // no splitting
+    in-out property <string> unit-mb;                   // size unit, as the listing writes it
+    in-out property <string> unit-gb;
     in-out property <string> archive-create;
     in-out property <string> archive-extract;
     in-out property <string> archive-managed;
@@ -60,6 +83,9 @@ export global Strings {
     in-out property <string> settings-language;
     in-out property <string> settings-theme;
     in-out property <string> settings-terminal;
+    in-out property <string> settings-terminal-add;           // "+" tooltip
+    in-out property <string> settings-terminal-remove;        // delete button tooltip
+    in-out property <string> settings-terminal-default-hint;  // under several terminals
     in-out property <string> settings-appearance;
     in-out property <string> theme-folder;
     in-out property <string> theme-reload;
@@ -88,8 +114,12 @@ export global Strings {
     in-out property <string> settings-grid-name-tooltip-hint;
     in-out property <string> settings-search-path-tooltip-label;
     in-out property <string> settings-search-path-tooltip-hint;
+    in-out property <string> settings-double-click-title;          // card: double-click in a view
+    in-out property <string> settings-double-click-empty-label;
+    in-out property <string> settings-double-click-empty-hint;
+    in-out property <string> settings-double-click-gutter-label;
+    in-out property <string> settings-double-click-gutter-hint;
     in-out property <string> settings-ws-panel-hint;
-    in-out property <string> settings-ws-shortcut-hint;
     in-out property <string> settings-compact-preview-label;
     in-out property <string> settings-thumbnail-zoom-label;
     in-out property <string> settings-thumbnail-zoom-hint;
@@ -155,6 +185,9 @@ export global Strings {
     in-out property <string> cloud-content-remote-tip;
     in-out property <string> show-hidden-tooltip;
     in-out property <string> manual-order-label;
+    in-out property <string> manual-leave-title;         // confirmation before a manual order is discarded
+    in-out property <string> manual-leave-body;
+    in-out property <string> manual-leave-confirm;
     in-out property <string> manual-order-hint;
     in-out property <string> manual-order-drag;
     in-out property <string> group-section;
@@ -162,6 +195,16 @@ export global Strings {
     in-out property <string> group-colored-folders-first;
     in-out property <string> group-files-first;
     in-out property <string> group-mixed;
+    // Sections of a listing: the menu entry, its criteria that have no column
+    // label of their own, its two options and the fold-all command. Section
+    // titles themselves are resolved on the bridge side.
+    in-out property <string> group-by-label;
+    in-out property <string> group-by-none;
+    in-out property <string> group-by-kind;
+    in-out property <string> group-single-open;
+    in-out property <string> group-folders-apart;
+    in-out property <string> sections-collapse-all;
+    in-out property <string> sections-expand-all;
 
     in-out property <string> tab-new-tooltip;
     in-out property <string> tab-scroll-left;   // left-scroll chevron tooltip
@@ -173,6 +216,10 @@ export global Strings {
     in-out property <string> tabbar-right;          // … vertical bar on the right option
     in-out property <string> tab-unavailable;       // folder-not-found banner
     in-out property <string> tab-unavailable-hint;
+    // An address served by the desktop rather than by a filesystem.
+    in-out property <string> uri-foreign-title;
+    in-out property <string> uri-foreign-hint;
+    in-out property <string> uri-foreign-open;
     in-out property <string> tab-group-closed-title;
     in-out property <string> tab-group-closed-hint;
     in-out property <string> tab-group-open-title;
@@ -199,7 +246,25 @@ export global Strings {
 
     in-out property <string> ctx-open;
     in-out property <string> ctx-open-new-tab;
+    in-out property <string> ctx-open-new-tabs;      // same row for a selection spanning folders
     in-out property <string> ctx-open-new-pane;
+    in-out property <string> ctx-open-preview;           // menu entry: read-only preview of a file
+    in-out property <string> preview-here;               // its flyout: in a tab of this view
+    in-out property <string> preview-workspace;
+    in-out property <string> preview-show-in-folder;     // preview button: the file in its folder
+    in-out property <string> preview-loading;
+    in-out property <string> preview-prev-page;
+    in-out property <string> preview-next-page;
+    in-out property <string> preview-wrap;
+    in-out property <string> preview-find-hint;
+    in-out property <string> preview-find-prev;
+    in-out property <string> preview-find-next;
+    in-out property <string> preview-prev-file;
+    in-out property <string> preview-next-file;
+    in-out property <string> preview-none-title;
+    in-out property <string> preview-none-hint;
+    in-out property <string> preview-detach;
+    in-out property <string> preview-percent-sign;    // follows a zoom percentage, spaced as the language writes it
     in-out property <string> ctx-open-admin;           // "Open as administrator" (file, Windows)
     in-out property <string> ctx-open-with;
     in-out property <string> ctx-open-parent;
@@ -207,6 +272,7 @@ export global Strings {
     in-out property <string> ctx-new;                  // unified parent entry "New" (flyout)
     in-out property <string> ctx-new-folder;
     in-out property <string> ctx-new-file;
+    in-out property <string> paste-text-title;         // creation popup for text pasted into a folder
     in-out property <string> ctx-new-registered;
     in-out property <string> ctx-new-shortcut;         // "New shortcut" (.lnk, Windows)
     in-out property <string> create-shortcut-target;   // label of the "Target" field (shortcut popup)
@@ -242,7 +308,16 @@ export global Strings {
     in-out property <string> settings-tooltip;
     in-out property <string> settings-title;
     in-out property <string> settings-tab-general;       // "General" tab label
+    in-out property <string> settings-window-title;
+    in-out property <string> settings-restore-position;
+    in-out property <string> settings-restore-position-hint;
+    in-out property <string> settings-restore-screen;
+    in-out property <string> settings-restore-screen-hint;
     in-out property <string> settings-tab-storage;       // "Storage" tab label
+    in-out property <string> settings-tab-about;         // "About" tab label
+    in-out property <string> about-updates;              // before the latest release link
+    in-out property <string> about-issues;               // before the issue tracker link
+    in-out property <string> about-slint;                // before the interface toolkit link
     in-out property <string> prop-title;                 // properties panel title
     in-out property <string> prop-tab-general;           // its first tab
     in-out property <string> prop-tab-permissions;       // its second tab
@@ -265,6 +340,9 @@ export global Strings {
     in-out property <string> settings-new-workspace-hint;
     in-out property <string> settings-group-dates;          // card: dates and sizes
     in-out property <string> settings-group-tooltips;
+    in-out property <string> settings-group-views;          // card: behaviour of every view
+    in-out property <string> settings-reorder-manual-label;
+    in-out property <string> settings-reorder-manual-hint;
     in-out property <string> settings-group-workspaces;
     in-out property <string> settings-folder-depth-hint;    // shared under both depth spin boxes
     in-out property <string> settings-columns-section;   // "Default columns"
@@ -311,14 +389,17 @@ export global Strings {
     in-out property <string> btn-cancel;
 
     // Name conflict on paste
-    in-out property <string> paste-conflict-title;
-    in-out property <string> paste-conflict-hint;
     in-out property <string> paste-conflict-taken;
     in-out property <string> paste-conflict-skip;
     in-out property <string> paste-conflict-confirm;
     in-out property <string> paste-conflict-replace;       // "Replace"
-    in-out property <string> paste-conflict-replace-all;   // "Replace all"
-    in-out property <string> paste-conflict-skip-all;      // "Skip all"
+    in-out property <string> paste-conflict-merge;
+    in-out property <string> paste-conflict-keep-both;
+    // What a choice does, beside it: where the old item goes.
+    in-out property <string> paste-conflict-merge-hint;
+    in-out property <string> paste-conflict-merge-no-trash;
+    in-out property <string> paste-conflict-replace-hint;
+    in-out property <string> paste-conflict-no-trash;
 
     // File-drag feedback.
     in-out property <string> drag-open-with;               // "Open with this program"
@@ -346,6 +427,7 @@ export global Strings {
     in-out property <string> ws-toast-renamed;
     in-out property <string> ws-toast-deleted;
     in-out property <string> ws-notice-saved;            // global toast with {name} (Ctrl+S)
+    in-out property <string> ws-notice-loaded;           // global toast with {name} (workspace loaded)
     in-out property <string> ws-notice-save-failed;       // global error with {name}
     // "Unsaved changes" safeguard when loading.
     in-out property <string> ws-dirty-title;           // dialog title (with {name})
@@ -361,8 +443,13 @@ export global Strings {
     in-out property <string> ws-shortcut-remember;
     in-out property <string> ws-panel-remember;
     in-out property <string> ws-dirty-tooltip;         // amber dot tooltip: "Unsaved changes"
-    in-out property <string> ws-slot-assign;           // empty badge: offer to assign a shortcut
-    in-out property <string> ws-slot-none;             // picker: the entry that clears the slot
+    in-out property <string> ws-slot-assign;
+    in-out property <string> ws-quicklaunch-pin;
+    in-out property <string> ws-quicklaunch-pinned;
+    in-out property <string> ws-quicklaunch-requires-number;
+    in-out property <string> ws-quicklaunch-off;
+    in-out property <string> ws-quicklaunch-apply;
+    in-out property <string> ws-quicklaunch-failed;
     in-out property <string> ws-theme-assign;          // empty swatch: offer to impose a theme
     in-out property <string> ws-theme-none;            // picker: the entry that follows the global theme
     in-out property <string> ws-toast-slot-moved;      // panel toast: the slot changed hands
@@ -384,6 +471,11 @@ export global Strings {
     in-out property <string> sidebar-root;             // root drive "/" label when unnamed
     in-out property <string> sidebar-empty-trash;      // context menu: "Empty trash"
     in-out property <string> sidebar-empty-trash-confirm; // 2nd click: confirmation
+    in-out property <string> sidebar-hide-entry;       // place menu: "Hide from sidebar"
+    in-out property <string> sidebar-hidden-entries;   // header menu and marker tooltip
+    in-out property <string> sidebar-show-all;         // hidden list: restore every entry
+    in-out property <string> sidebar-no-hidden;        // hidden list when empty
+    in-out property <string> sidebar-hidden-absent;    // suffix of a hidden entry not present now
     in-out property <string> exit-title;
     in-out property <string> exit-body;
     in-out property <string> exit-stay;
@@ -443,6 +535,7 @@ export global Strings {
     in-out property <string> ow-used-ext-placeholder;
     in-out property <string> ow-run-as-admin;    // "Run as administrator" checkbox (Windows)
     in-out property <string> ow-default-ext-hint; // tooltip for the "default app" label
+    in-out property <string> ow-default-no-ext;  // box: also the default for files without extension
     in-out property <string> ow-show-in-section;  // title of the "Where to show this command" panel
     in-out property <string> ow-ctx-menu;        // "Show in the context menu:" label
     in-out property <string> ow-ctx-files;       // "Files" checkbox
@@ -468,6 +561,4 @@ export global Strings {
     in-out property <string> ow-empty;
     in-out property <string> ow-search-placeholder;
     in-out property <string> ow-no-results;
-    in-out property <string> ow-promote;
-    in-out property <string> ow-promote-add;
 }

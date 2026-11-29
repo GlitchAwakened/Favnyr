@@ -119,16 +119,24 @@ fn successful_confirmation_preserves_custom_arguments_and_only_sets_an_explicit_
 }
 
 #[test]
-fn native_associations_keep_the_os_key_and_extensionless_files_get_no_default() {
+fn native_associations_keep_the_os_key_and_become_the_default_without_extension() {
     let mut store = openers::OpenerStore::default();
     let handler = handler("app02", "App02", None);
     record_success(&mut store, &handler, "", true);
     assert_eq!(store.openers.len(), 1);
     assert_eq!(store.openers[0].assoc.as_deref(), Some("app02"));
     assert!(store.openers[0].default_exts.is_empty());
+    // "Set as default" on a file without extension makes it the default
+    // for those files, as the custom command's box does.
+    assert!(store.openers[0].default_no_ext);
+    assert_eq!(
+        store.default_for("").map(|opener| opener.id.clone()),
+        Some(store.openers[0].id.clone())
+    );
     record_success(&mut store, &handler, "txt", true);
     assert_eq!(store.openers.len(), 1);
     assert_eq!(store.openers[0].default_exts, ["txt"]);
+    assert!(store.openers[0].default_no_ext);
 }
 
 fn show_rows(ui: &MainWindow, context: &mut Context) {

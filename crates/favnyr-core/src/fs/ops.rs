@@ -191,6 +191,39 @@ pub fn is_valid_file_name(name: &str) -> bool {
 /// in `parent`. Rejects an invalid name ([`check_file_name`]) and a target
 /// that **already exists** (never overwrites). Returns the created path.
 pub fn create_entry(parent: &Path, name: &str, is_dir: bool) -> Result<PathBuf> {
+    if !is_dir {
+        return create_file_with_contents(parent, name, &[]);
+    }
+    let target = free_entry_target(parent, name)?;
+    std::fs::create_dir(&target)?;
+    Ok(target)
+}
+
+/// Creates a file named `name` in `parent` holding `contents`, under the
+/// rules of [`create_entry`]: a valid name, nothing already there, never
+/// overwritten. A write that fails part-way removes the file it had just
+/// created, so no truncated copy is left behind.
+pub fn create_file_with_contents(parent: &Path, name: &str, contents: &[u8]) -> Result<PathBuf> {
+    use std::io::Write;
+    let target = free_entry_target(parent, name)?;
+    // `create_new` also closes the race window between the check and the
+    // creation: a file that appears in the meantime is never truncated, even
+    // on a share watched by another application.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)?;
+    if let Err(err) = file.write_all(contents) {
+        drop(file);
+        let _ = std::fs::remove_file(&target);
+        return Err(err.into());
+    }
+    Ok(target)
+}
+
+/// Path a new entry named `name` would take in `parent`, once the name is
+/// known to be valid and nothing occupies it yet.
+fn free_entry_target(parent: &Path, name: &str) -> Result<PathBuf> {
     let name = name.trim();
     if let Err(reason) = check_file_name(name) {
         return Err(Error::Workspace(format!(
@@ -202,27 +235,13 @@ pub fn create_entry(parent: &Path, name: &str, is_dir: bool) -> Result<PathBuf> 
     // treats any directory entry as occupied, which is exactly the rule
     // expected for a creation without replacement.
     match std::fs::symlink_metadata(&target) {
-        Ok(_) => {
-            return Err(Error::Workspace(format!(
-                "{} already exists",
-                target.display()
-            )));
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
+        Ok(_) => Err(Error::Workspace(format!(
+            "{} already exists",
+            target.display()
+        ))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(target),
+        Err(err) => Err(err.into()),
     }
-    if is_dir {
-        std::fs::create_dir(&target)?;
-    } else {
-        // `create_new` also closes the race window between the check above
-        // and the creation: a file that appears in the meantime is never
-        // truncated, even on a share watched by another application.
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target)?;
-    }
-    Ok(target)
 }
 
 // ---------- Unique name generation ----------
@@ -649,6 +668,135 @@ fn copy_tree_inner(
     }
 }
 
+/// Merges folder `src` into the existing folder `dst`, as a file manager does
+/// when a folder is pasted onto one of the same name:
+///   - what `dst` lacks is copied, or moved when `moving` (a rename, the copy
+///     taking over when the two sides are on different volumes);
+///   - a folder present on both sides is merged in turn;
+///   - a file present on both sides is replaced, the old one handed to
+///     `discard` first (the trash, for the interface);
+///   - a file facing a folder cannot be merged nor replaced without losing
+///     one of them: the pasted one lands beside it under a free name.
+///
+/// Links are never followed into on the destination side: one met there is
+/// treated as a file, so a merge never writes outside `dst`. Reporting,
+/// skipping and cancellation follow `copy_tree_progress`. A move leaves in
+/// `src` what it copied rather than renamed; the caller removes `src` once
+/// nothing was skipped, as after a copy across volumes.
+pub fn merge_tree_progress(
+    src: &Path,
+    dst: &Path,
+    moving: bool,
+    on_bytes: &mut dyn FnMut(u64),
+    on_skipped: &mut dyn FnMut(&Path, &crate::Error),
+    discard: &mut dyn FnMut(&Path) -> Result<()>,
+    cancel: &dyn Fn() -> bool,
+) -> Result<OpStatus> {
+    let mut entered: Vec<DirMark> = Vec::new();
+    let mut merge = Merge {
+        moving,
+        on_bytes,
+        on_skipped,
+        discard,
+        cancel,
+    };
+    merge.folder(src, dst, &mut entered)
+}
+
+/// What one merge carries down its folders.
+struct Merge<'a> {
+    moving: bool,
+    on_bytes: &'a mut dyn FnMut(u64),
+    on_skipped: &'a mut dyn FnMut(&Path, &crate::Error),
+    discard: &'a mut dyn FnMut(&Path) -> Result<()>,
+    cancel: &'a dyn Fn() -> bool,
+}
+
+impl Merge<'_> {
+    fn folder(&mut self, src: &Path, dst: &Path, entered: &mut Vec<DirMark>) -> Result<OpStatus> {
+        if (self.cancel)() {
+            return Ok(OpStatus::Cancelled);
+        }
+        let mark = dir_mark(src);
+        if let Some(mark) = mark.as_ref()
+            && entered.contains(mark)
+        {
+            return Err(loops_back(src));
+        }
+        let marked = mark.is_some();
+        if let Some(mark) = mark {
+            entered.push(mark);
+        }
+        let walk = (|| -> Result<OpStatus> {
+            for entry in std::fs::read_dir(src)? {
+                let entry = entry?;
+                if (self.cancel)() {
+                    return Ok(OpStatus::Cancelled);
+                }
+                let child = entry.path();
+                match self.entry(&child, &dst.join(entry.file_name()), entered) {
+                    Ok(OpStatus::Cancelled) => return Ok(OpStatus::Cancelled),
+                    Ok(OpStatus::Done) => {}
+                    Err(err) => (self.on_skipped)(&child, &err),
+                }
+            }
+            Ok(OpStatus::Done)
+        })();
+        if marked {
+            entered.pop();
+        }
+        walk
+    }
+
+    fn entry(
+        &mut self,
+        child: &Path,
+        target: &Path,
+        entered: &mut Vec<DirMark>,
+    ) -> Result<OpStatus> {
+        let existing = match std::fs::symlink_metadata(target) {
+            Ok(existing) => existing,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return self.place(child, target, entered);
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let pasted_dir = std::fs::symlink_metadata(child)?.is_dir();
+        match (pasted_dir, existing.is_dir()) {
+            (true, true) => self.folder(child, target, entered),
+            (false, false) => {
+                (self.discard)(target)?;
+                self.place(child, target, entered)
+            }
+            _ => {
+                let beside = unique_sibling(target);
+                self.place(child, &beside, entered)
+            }
+        }
+    }
+
+    /// Puts `child` at `target`, which is free: renamed when moving and the
+    /// volume allows it, copied otherwise.
+    fn place(
+        &mut self,
+        child: &Path,
+        target: &Path,
+        entered: &mut Vec<DirMark>,
+    ) -> Result<OpStatus> {
+        if self.moving && std::fs::rename(child, target).is_ok() {
+            return Ok(OpStatus::Done);
+        }
+        copy_tree_inner(
+            child,
+            target,
+            self.on_bytes,
+            self.on_skipped,
+            self.cancel,
+            entered,
+        )
+    }
+}
+
 /// Maximum bytes per transfer before checking cancellation and reporting
 /// progress again. Large chunks limit per-call overhead on network mounts.
 /// Linux can transfer them inside the kernel without allocating this buffer.
@@ -989,64 +1137,6 @@ fn windows_link(src: &Path, link: &Path) -> Result<()> {
         });
     }
     Ok(())
-}
-
-/// Copies `src` into `dst_dir`. If the name already exists there, suffixes
-/// `(1)`, `(2)`… Returns the final target path.
-pub fn copy_into(src: &Path, dst_dir: &Path) -> Result<PathBuf> {
-    let name = src
-        .file_name()
-        .ok_or_else(|| Error::Workspace(format!("no file name for {}", src.display())))?;
-    let proposed = dst_dir.join(name);
-    let target = unique_sibling(&proposed);
-    copy_path(src, &target)?;
-    Ok(target)
-}
-
-/// Moves `src` into `dst_dir`. Uses `std::fs::rename` (fast, atomic on the
-/// same filesystem) and falls back to copy + remove on ANY rename failure —
-/// crossing filesystems is the common case, but a bind mount or an exotic
-/// driver can refuse the rename with a different error, and copy + remove
-/// handles those just as well.
-///
-/// The fallback is not atomic: if the copy succeeds and the source cannot then
-/// be removed, the item exists in BOTH places and the removal error is
-/// returned. The caller must surface that outcome rather than treat it as a
-/// completed move.
-pub fn move_into(src: &Path, dst_dir: &Path) -> Result<PathBuf> {
-    let name = src
-        .file_name()
-        .ok_or_else(|| Error::Workspace(format!("no file name for {}", src.display())))?;
-    let proposed = dst_dir.join(name);
-    let target = unique_sibling(&proposed);
-
-    match std::fs::rename(src, &target) {
-        Ok(()) => Ok(target),
-        Err(_) => {
-            // Copy first, then drop the source: a failure here leaves the copy
-            // in place, which the propagated error tells the caller about.
-            copy_path(src, &target)?;
-            permanent_delete(src)?;
-            Ok(target)
-        }
-    }
-}
-
-/// Moves `src` to the **exact** path `dst` (which must not exist).
-/// Fast `rename`, with the same copy + remove fallback as [`move_into`] —
-/// including its non-atomicity: a source that cannot be removed after a
-/// successful copy leaves the item in both places and returns the error.
-/// Used when the target name has already been resolved (e.g. after the
-/// conflict popup).
-pub fn move_to(src: &Path, dst: &Path) -> Result<()> {
-    match std::fs::rename(src, dst) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            copy_path(src, dst)?;
-            permanent_delete(src)?;
-            Ok(())
-        }
-    }
 }
 
 /// Duplicates `src` in the same location with a unique suffix.
@@ -1667,6 +1757,60 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_pasted_onto_one_of_the_same_name_is_merged_into_it() {
+        for moving in [false, true] {
+            let dir = tempdir();
+            // Pasted: folder01/{subfolder01/a.txt, same.txt, clash}.
+            let pasted = dir.join("pasted").join("folder01");
+            std::fs::create_dir_all(pasted.join("subfolder01")).unwrap();
+            write_file(&pasted.join("subfolder01").join("a.txt"), b"A");
+            write_file(&pasted.join("same.txt"), b"new");
+            write_file(&pasted.join("clash"), b"file");
+            // Already there: folder01/{subfolder02/b.txt, same.txt, clash/}.
+            let existing = dir.join("folder01");
+            std::fs::create_dir_all(existing.join("subfolder02")).unwrap();
+            std::fs::create_dir(existing.join("clash")).unwrap();
+            write_file(&existing.join("subfolder02").join("b.txt"), b"B");
+            write_file(&existing.join("same.txt"), b"old");
+
+            let mut discarded = Vec::new();
+            let status = merge_tree_progress(
+                &pasted,
+                &existing,
+                moving,
+                &mut |_| {},
+                &mut |path, err| panic!("{} skipped: {err}", path.display()),
+                &mut |path| {
+                    discarded.push(path.to_path_buf());
+                    std::fs::remove_file(path).map_err(Into::into)
+                },
+                &|| false,
+            )
+            .unwrap();
+            assert_eq!(status, OpStatus::Done);
+            // Both subfolders, the newer file, and the file beside the folder.
+            assert_eq!(
+                std::fs::read(existing.join("subfolder01").join("a.txt")).unwrap(),
+                b"A"
+            );
+            assert_eq!(
+                std::fs::read(existing.join("subfolder02").join("b.txt")).unwrap(),
+                b"B"
+            );
+            assert_eq!(std::fs::read(existing.join("same.txt")).unwrap(), b"new");
+            assert_eq!(discarded, [existing.join("same.txt")]);
+            assert!(existing.join("clash").is_dir());
+            assert_eq!(
+                std::fs::read(existing.join("clash - Copy01")).unwrap(),
+                b"file"
+            );
+            // A move renames what was missing out of the source.
+            assert_eq!(pasted.join("subfolder01").exists(), !moving);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
     fn path_size_sums_recursively() {
         let dir = tempdir();
         let sub = dir.join("d");
@@ -2168,6 +2312,21 @@ mod tests {
     }
 
     #[test]
+    fn a_file_created_with_contents_holds_them_and_never_replaces_another() {
+        let dir = tempdir();
+        let text = "line01\r\nligne 02 é\n".as_bytes();
+        let created = create_file_with_contents(&dir, " my_file.txt ", text).unwrap();
+        assert_eq!(created, dir.join("my_file.txt"));
+        assert_eq!(std::fs::read(&created).unwrap(), text);
+        // An existing file keeps its own contents.
+        assert!(create_file_with_contents(&dir, "my_file.txt", b"other").is_err());
+        assert_eq!(std::fs::read(&created).unwrap(), text);
+        // Same name rules as any creation.
+        assert!(create_file_with_contents(&dir, "a/b.txt", b"x").is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn a_name_the_filesystem_refuses_is_told_apart_from_a_name_already_taken() {
         // The distinction this function exists for: these are rejected on their
         // spelling alone, with no folder to compare against, so reporting them
@@ -2240,25 +2399,6 @@ mod tests {
         ] {
             assert_eq!(check_file_name(ok), Ok(()), "{ok} should be accepted");
         }
-    }
-
-    #[test]
-    fn move_into_uses_unique_name_on_collision() {
-        let dir = tempdir();
-        let from = dir.join("src");
-        std::fs::create_dir(&from).unwrap();
-        write_file(&from.join("a.txt"), b"A");
-
-        let into = dir.join("into");
-        std::fs::create_dir(&into).unwrap();
-        write_file(&into.join("src"), b"existing"); // collision
-
-        let dst = move_into(&from, &into).unwrap();
-        // The "existing" content is intact, the move generated "src - Copy01".
-        assert_eq!(dst.file_name().unwrap(), "src - Copy01");
-        assert!(dst.is_dir());
-        assert_eq!(std::fs::read(into.join("src")).unwrap(), b"existing");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     // Trash restoration compares the CANONICALIZED original path (as returned

@@ -1,0 +1,109 @@
+// Navigation and display choices shared by explorer views and file pickers.
+import { NavIconButton } from "controls.slint";
+import { TabBarMenuItem } from "menus.slint";
+import { Strings } from "strings.slint";
+import { NavKeys } from "globals.slint";
+import { Theme, Tokens } from "theme.slint";
+
+export component ViewNavigation inherits Rectangle {
+    in property <int> columns: 6;
+    in property <bool> navigation-enabled: true;
+    in property <bool> listing-enabled: true;
+    in property <bool> can-back;
+    in property <bool> can-forward;
+    in property <bool> can-parent: true;
+    in property <bool> grid;
+    in property <bool> hidden;
+    in property <bool> shortcut-hints: true;
+    callback back();
+    callback forward();
+    callback parent-folder();
+    callback refresh();
+    callback display-options(length, length);
+    callback toggle-hidden();
+    height: ceil(6 / max(1, root.columns)) * 32px - 4px;
+    NavIconButton {
+        x: 0px; y: 0px;
+        enabled: root.navigation-enabled && root.can-back;
+        icon: @image-url("../../assets/icons/chevron-left.svg");
+        tooltip-text: root.shortcut-hints ? NavKeys.hint(Strings.nav-prev, NavKeys.back) : Strings.nav-prev;
+        clicked => { root.back(); }
+    }
+    NavIconButton {
+        x: mod(1, root.columns) * 36px; y: floor(1 / root.columns) * 32px;
+        enabled: root.navigation-enabled && root.can-forward;
+        icon: @image-url("../../assets/icons/chevron-right.svg");
+        tooltip-text: root.shortcut-hints ? NavKeys.hint(Strings.nav-next, NavKeys.forward) : Strings.nav-next;
+        clicked => { root.forward(); }
+    }
+    NavIconButton {
+        x: mod(2, root.columns) * 36px; y: floor(2 / root.columns) * 32px;
+        enabled: root.navigation-enabled && root.can-parent;
+        icon: @image-url("../../assets/icons/arrow-up.svg");
+        tooltip-text: root.shortcut-hints ? NavKeys.hint(Strings.nav-parent, NavKeys.parent) : Strings.nav-parent;
+        clicked => { root.parent-folder(); }
+    }
+    NavIconButton {
+        x: mod(3, root.columns) * 36px; y: floor(3 / root.columns) * 32px;
+        enabled: root.navigation-enabled;
+        icon: @image-url("../../assets/icons/refresh.svg");
+        tooltip-text: root.shortcut-hints ? NavKeys.hint(Strings.nav-refresh, NavKeys.refresh) : Strings.nav-refresh;
+        clicked => { root.refresh(); }
+    }
+    NavIconButton {
+        x: mod(4, root.columns) * 36px; y: floor(4 / root.columns) * 32px;
+        enabled: root.listing-enabled;
+        icon: root.grid ? @image-url("../../assets/icons/grid.svg") : @image-url("../../assets/icons/list.svg");
+        tooltip-text: Strings.view-mode-tooltip;
+        dismiss-bump: false;
+        clicked-at(x, y) => { root.display-options(x, y); }
+    }
+    NavIconButton {
+        x: mod(5, root.columns) * 36px; y: floor(5 / root.columns) * 32px;
+        enabled: root.listing-enabled;
+        icon: root.hidden ? @image-url("../../assets/icons/eye.svg") : @image-url("../../assets/icons/eye-off.svg");
+        tooltip-text: root.shortcut-hints
+            ? NavKeys.hint(Strings.show-hidden-tooltip, NavKeys.hidden)
+            : Strings.show-hidden-tooltip;
+        clicked => { root.toggle-hidden(); }
+    }
+}
+
+export component ViewDisplayMenu inherits Rectangle {
+    in property <bool> grid;
+    in property <bool> previews;
+    callback arrangement(bool);
+    callback preview(bool);
+    width: 224px; height: 164px;
+    background: Theme.background;
+    border-radius: Tokens.radius-overlay;
+    border-width: 1px; border-color: Theme.border;
+    drop-shadow-blur: 18px;
+    drop-shadow-color: Theme.shadow.with-alpha(0.25);
+    drop-shadow-offset-y: 4px;
+    TouchArea { }
+    VerticalLayout {
+        padding: 4px; spacing: 0px;
+        TabBarMenuItem {
+            icon: @image-url("../../assets/icons/list.svg");
+            label: Strings.view-layout-list; selected: !root.grid;
+            clicked => { root.arrangement(false); }
+        }
+        TabBarMenuItem {
+            icon: @image-url("../../assets/icons/grid.svg");
+            label: Strings.view-layout-grid; selected: root.grid;
+            clicked => { root.arrangement(true); }
+        }
+        Rectangle { height: 1px; background: Tokens.hairline; }
+        TabBarMenuItem {
+            icon: @image-url("../../assets/icons/file.svg");
+            label: Strings.settings-view-mode-list; selected: !root.previews;
+            clicked => { root.preview(false); }
+        }
+        TabBarMenuItem {
+            icon: @image-url("../../assets/icons/image.svg");
+            label: Strings.settings-view-mode-previews; selected: root.previews;
+            clicked => { root.preview(true); }
+        }
+    }
+}

@@ -40,7 +40,7 @@ fn video_seek_offset(duration_secs: Option<f64>) -> f64 {
 ///
 /// `None` if neither path succeeds → the caller falls back to the
 /// "intro skip + representative frame" heuristic.
-fn video_duration_secs(path: &Path) -> Option<f64> {
+pub fn video_duration_secs(path: &Path) -> Option<f64> {
     mp4_duration_secs(path).or_else(|| ffprobe_duration_secs(path))
 }
 

@@ -351,7 +351,7 @@ pub(in crate::bridge) fn install(window: &MainWindow, state: &AppState) {
                 .tabs
                 .iter()
                 .zip(&saved.dirs)
-                .map(|(t, p)| Tab::restored(p.clone(), t))
+                .map(|(t, p)| Tab::received(p.clone(), t))
                 .collect(),
             active: saved.view.active_tab,
         };

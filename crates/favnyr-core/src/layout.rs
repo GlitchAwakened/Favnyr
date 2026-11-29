@@ -13,7 +13,7 @@
 //!
 //! **Leaves** reference a panel by index into
 //! [`crate::workspace::WorkspaceState::panels`]: the tree describes *where*
-//! each panel goes, while the `Vec<PanelState>` describes *what* each panel
+//! each panel goes, while the `Vec<ViewState>` describes *what* each panel
 //! contains. This separation lets the GUI consume a flat list of panels.
 
 use serde::{Deserialize, Serialize};

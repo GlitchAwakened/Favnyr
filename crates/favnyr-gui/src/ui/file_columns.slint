@@ -1,0 +1,125 @@
+import { ColumnInfo } from "types.slint";
+import { ColumnHeader } from "file_list.slint";
+import { Tokens } from "theme.slint";
+
+// Column headers and live widths shared by both file browsers.
+export component FileColumns inherits Rectangle {
+    in property <[ColumnInfo]> columns;
+    in property <bool> sorting-enabled: true;
+    in property <string> sort-column;
+    in property <bool> sort-asc: true;
+    callback interaction-start();
+    callback clicked-header();
+    callback sort-clicked(string);
+    callback column-resized(string, length);
+    callback column-moved(string, float);
+    callback context-menu(length, length);
+    in-out property <length> col-name-width;
+    in-out property <length> col-path-width;
+    in-out property <length> col-size-width;
+    in-out property <length> col-modified-width;
+    in-out property <length> col-created-width;
+    in-out property <length> col-ext-width;
+    in-out property <length> col-resolution-width;
+    in-out property <length> col-depth-width;
+    in-out property <length> col-age-width;
+    property <bool> col-drag-active: false;
+    property <length> col-drag-center: 0px;   // center of the dragged column (plain)
+    property <length> col-drag-delta: 0px;
+    property <int> col-drop-idx: -1;
+    property <string> col-drag-id: "";
+
+    public function cancel-drag() {
+        root.col-drag-active = false;
+        root.col-drag-id = "";
+        root.col-drag-delta = 0px;
+        root.col-drop-idx = -1;
+    }
+
+    // Width of a column by its id. All resizable.
+    public pure function width-of(id: string) -> length {
+        id == "path" ? root.col-path-width
+            : id == "size" ? root.col-size-width
+            : id == "modified" ? root.col-modified-width
+            : id == "created" ? root.col-created-width
+            : id == "ext" ? root.col-ext-width
+            : id == "resolution" ? root.col-resolution-width
+            : id == "depth" ? root.col-depth-width
+            : id == "age" ? root.col-age-width
+            : root.col-name-width;
+    }
+    // Applies a width to the right property (live resize, `for`-compatible).
+    public function set-col-width(id: string, w: length) {
+        if (id == "path") { root.col-path-width = w; }
+        else if (id == "size") { root.col-size-width = w; }
+        else if (id == "modified") { root.col-modified-width = w; }
+        else if (id == "created") { root.col-created-width = w; }
+        else if (id == "ext") { root.col-ext-width = w; }
+        else if (id == "resolution") { root.col-resolution-width = w; }
+        else if (id == "depth") { root.col-depth-width = w; }
+        else if (id == "age") { root.col-age-width = w; }
+        else { root.col-name-width = w; }
+    }
+
+    out property <length> content-width: headers.preferred-width;
+    height: 30px;
+    TouchArea {
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                root.interaction-start();
+                root.context-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            } else if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.clicked-header();
+            }
+        }
+    }
+    headers := HorizontalLayout {
+        // Aligned with the rows' content (see FileItemView).
+        padding-left: Tokens.gutter-content;
+        padding-right: 8px;
+        spacing: Tokens.col-gap;
+        alignment: start;
+
+        // Headers rendered dynamically based on their order and
+        // visibility. The width is resolved via `width-of`, then
+        // applied via `set-col-width` and persisted.
+        for col[ci] in root.columns : ColumnHeader {
+            column-width: root.width-of(col.id);
+            label: col.label;
+            active: root.sorting-enabled && root.sort-column == col.id;
+            asc: root.sort-asc;
+            index: ci;
+            count: root.columns.length;
+            offset: col.offset;
+            col-drag-active: root.col-drag-active;
+            col-drag-new-center: root.col-drag-center + root.col-drag-delta;
+            col-drop-idx: root.col-drop-idx;
+            interaction-start => { root.interaction-start(); }
+            clicked => {
+                root.clicked-header();
+                if (root.sorting-enabled) { root.sort-clicked(col.id); }
+            }
+            resized(w) => { root.set-col-width(col.id, w); }
+            resize-finished => { root.column-resized(col.id, root.width-of(col.id)); }
+            right-clicked(x, y) => { root.context-menu(x, y); }
+            reorder-start(center) => {
+                root.col-drag-active = true;
+                root.col-drag-id = col.id;
+                root.col-drag-center = center;
+                root.col-drag-delta = 0px;
+                root.col-drop-idx = -1;
+            }
+            reorder-move(delta) => { root.col-drag-delta = delta; }
+            report-drop-target(t) => { root.col-drop-idx = t; }
+            reorder-end(delta) => {
+                if (root.col-drag-active && root.col-drag-id != "") {
+                    root.column-moved(root.col-drag-id, delta / 1px);
+                }
+                root.col-drag-active = false;
+                root.col-drag-id = "";
+                root.col-drag-delta = 0px;
+                root.col-drop-idx = -1;
+            }
+        }
+    }
+}

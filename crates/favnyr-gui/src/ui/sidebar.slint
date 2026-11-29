@@ -2,10 +2,25 @@
 // and the activity rail.
 
 import { ScrollView } from "widgets.slint";
+import { QuicklaunchEntry } from "types.slint";
+import { WorkspaceQuicklaunchRail } from "workspace_quicklaunch.slint";
 import { MenuShortcuts, SidebarPlace } from "types.slint";
 import { Strings } from "strings.slint";
 import { Dismiss, Tip } from "globals.slint";
 import { Theme, Tokens } from "theme.slint";
+import { TreeChevron } from "controls.slint";
+
+// Name shown for a place, shared by its row and the list of hidden entries.
+// The home folder, the trash and an unnamed root are named by the interface
+// language rather than by the filesystem.
+export global SidebarText {
+    public pure function place-label(kind: int, raw: string) -> string {
+        return kind == 1 ? Strings.sidebar-home
+            : kind == 3 ? Strings.sidebar-trash
+            : (kind == 2 && raw == "") ? Strings.sidebar-root
+            : raw;
+    }
+}
 
 // Capacity gauge shown at the right end of a drive row.
 //
@@ -103,6 +118,16 @@ component SidebarItem inherits Rectangle {
     in property <string> space-text;
     in property <string> space-text-short;
     in property <string> space-hint;
+    // Folder tree: the section shows a chevron column at all, and this row's
+    // own place in it. Rows under a place are indented by their depth.
+    in property <bool> tree: false;
+    in property <int> depth: 0;
+    in property <bool> expandable: false;
+    in property <bool> expanded: false;
+    in property <bool> loading: false;
+    callback toggle-expanded();
+    // This row is the folder the active view shows.
+    in property <bool> current: false;
     /// Width of the whole side panel, handed down rather than measured.
     ///
     /// The gauge sizes itself to its text, so it FEEDS the row's layout. Were
@@ -128,9 +153,15 @@ component SidebarItem inherits Rectangle {
     // 9 + 9 spacing + 8 padding = 50px of row chrome. The thresholds keep at
     // least 64px for the drive's name, because a row that says how full a disk
     // is but no longer says WHICH disk has traded away the wrong thing.
-    property <int> space-tier: root.panel-width >= 185px ? 2
-        : root.panel-width >= 170px ? 1
+    // The chevron column adds 16px plus one 9px spacing to the row chrome,
+    // and the thresholds move by as much so the drive's name keeps its room.
+    property <length> tree-chrome: root.tree ? 25px : 0px;
+    property <int> space-tier: root.panel-width >= 185px + root.tree-chrome ? 2
+        : root.panel-width >= 170px + root.tree-chrome ? 1
         : 0;
+    // Indentation capped like the favorites tree: deeper levels keep the
+    // last offset rather than pushing the name out of the panel.
+    property <length> indent: min(root.depth, 5) * 14px;
 
     // Below the narrowest tier the gauge is dropped entirely rather than shown
     // bare. A capsule with no figures still costs 28px of a row that has none
@@ -150,11 +181,24 @@ component SidebarItem inherits Rectangle {
     // highlight exactly where the pointer is.
     background: (touch.has-hover || gauge-hover.has-hover)
         ? Theme.alternate-background
+        : root.current ? Theme.accent-background.with-alpha(0.16)
         : transparent;
     HorizontalLayout {
-        padding-left: 8px;
+        padding-left: 8px + root.indent;
         padding-right: 8px;
         spacing: 9px;
+        // Chevron column, present on every row of a section that unfolds so
+        // the icons stay aligned whether or not a row has children. Visual
+        // only: `chevron-touch` below answers the click.
+        chevron-slot := TreeChevron {
+            width: root.tree ? 16px : 0px;
+            visible: root.tree;
+            height: parent.height;
+            expandable: root.expandable;
+            expanded: root.expanded;
+            loading: root.loading;
+            highlighted: chevron-touch.has-hover;
+        }
         // Full-height icon slot → vertically centered image (otherwise the
         // layout pins the 16px image to the top of the row).
         Rectangle {
@@ -213,7 +257,7 @@ component SidebarItem inherits Rectangle {
                 y: (parent.height - self.height) / 2;
                 used-ratio: root.space-used-ratio;
                 level: root.space-level;
-                avail-width: max(28px, root.panel-width - 126px);
+                avail-width: max(28px, root.panel-width - 126px - root.tree-chrome);
                 label: root.space-tier == 2 ? root.space-text : root.space-text-short;
             }
         }
@@ -311,6 +355,28 @@ component SidebarItem inherits Rectangle {
     // simply not dependable at the moment hovering begins. A real touch area
     // has one honest state, `has-hover`, and Slint maintains it. Zero width
     // when there is no gauge, so it cannot intercept anything.
+    // Pointer area of the chevron, on top of the row's for the same reason as
+    // the gauge's. It does not hand its events to the row: a click here folds
+    // or unfolds and never navigates, and no drag starts from it. Zero width
+    // when there is no chevron, so the row keeps the whole surface.
+    chevron-touch := TouchArea {
+        x: chevron-slot.x;
+        y: 0;
+        width: root.tree && root.expandable ? chevron-slot.width : 0px;
+        height: parent.height;
+        mouse-cursor: pointer;
+        pointer-event(ev) => {
+            if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                Dismiss.serial += 1;
+            }
+            if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.up
+                    && self.mouse-x >= 0px && self.mouse-x <= self.width
+                    && self.mouse-y >= 0px && self.mouse-y <= self.height) {
+                root.toggle-expanded();
+            }
+        }
+    }
+
     gauge-hover := TouchArea {
         x: gauge-slot.x;
         y: 0;
@@ -399,6 +465,7 @@ component SidebarHeaderActionSlot inherits Rectangle {
 // 6px threshold keeps the legacy collapse click; past this threshold, the gesture
 // becomes exclusively a drag and never changes the chevron's state.
 export component SidebarSectionHeader inherits Rectangle {
+    in property <bool> draggable: true;
     callback toggled();
     callback drag-started(int, length, length); // section, absolute x/y
     callback drag-moved(int, length, length);
@@ -413,6 +480,12 @@ export component SidebarSectionHeader inherits Rectangle {
     in property <string> new-container-tooltip;
     in property <string> collapse-tooltip;
     in property <bool> reorder-drag-active: false;
+    /// Entries the user hid from this section. Above zero, a small marker
+    /// shows the count and leads back to them.
+    in property <int> hidden-count: 0;
+    /// Asks for the section's menu at an absolute position: the whole menu on
+    /// a right-click, the list of hidden entries alone from the marker.
+    callback menu-requested(length, length, bool);
     property <length> down-abs-x;
     property <length> down-abs-y;
     property <bool> dragging: false;
@@ -431,7 +504,7 @@ export component SidebarSectionHeader inherits Rectangle {
 
     // Whole surface draggable, below the Favorites action buttons.
     header-touch := TouchArea {
-        mouse-cursor: root.dragging ? grabbing : grab;
+        mouse-cursor: root.draggable ? (root.dragging ? grabbing : grab) : pointer;
         pointer-event(ev) => {
             if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
                 Dismiss.serial += 1;
@@ -450,9 +523,16 @@ export component SidebarSectionHeader inherits Rectangle {
                     root.toggled();
                 }
             }
+            // Like a row, a right-click does not bump `Dismiss`, so an open
+            // menu moves here instead of closing.
+            if (ev.button == PointerEventButton.right && ev.kind == PointerEventKind.down
+                    && !root.dragging) {
+                root.menu-requested(self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y, false);
+            }
         }
         moved => {
-            if (self.pressed) {
+            if (root.draggable && self.pressed) {
                 let ax: length = self.absolute-position.x + self.mouse-x;
                 let ay: length = self.absolute-position.y + self.mouse-y;
                 if (!root.dragging
@@ -492,6 +572,56 @@ export component SidebarSectionHeader inherits Rectangle {
             overflow: elide;
             horizontal-stretch: 1;
         }
+        // Marker of the hidden entries: a crossed eye and their count. It is
+        // the visible way back to them, a right-click on a header being
+        // something few people try. Its touch area sits above the drag
+        // surface, so a click here opens the list and never folds the section.
+        if root.hidden-count > 0 : Rectangle {
+            width: hidden-count-text.preferred-width + 30px;
+            height: 30px;
+            Rectangle {
+                x: 0px;
+                y: 3px;
+                width: parent.width;
+                height: 24px;
+                border-radius: 4px;
+                background: hidden-touch.has-hover ? Theme.alternate-background : transparent;
+            }
+            Image {
+                x: 6px;
+                y: (parent.height - self.height) / 2;
+                width: 12px;
+                height: 12px;
+                source: @image-url("../../assets/icons/eye-off.svg");
+                colorize: Theme.foreground.with-alpha(hidden-touch.has-hover ? 0.8 : 0.5);
+            }
+            hidden-count-text := Text {
+                x: 22px;
+                y: 0px;
+                height: parent.height;
+                text: root.hidden-count;
+                font-size: 10px;
+                color: Theme.foreground.with-alpha(hidden-touch.has-hover ? 0.8 : 0.5);
+                vertical-alignment: center;
+            }
+            hidden-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    Tip.text = "";
+                    root.menu-requested(self.absolute-position.x,
+                        self.absolute-position.y + self.height, true);
+                }
+                changed has-hover => {
+                    if (self.has-hover) {
+                        Tip.text = Strings.sidebar-hidden-entries;
+                        Tip.x = self.absolute-position.x;
+                        Tip.y = self.absolute-position.y + self.height + 4px;
+                    } else if (Tip.text == Strings.sidebar-hidden-entries) {
+                        Tip.text = "";
+                    }
+                }
+            }
+        }
         // The two Favorites actions precede the handle: this way it stays
         // at the same X, all the way to the right, across all four headers.
         if root.favorite-actions : SidebarHeaderActionSlot {
@@ -509,7 +639,8 @@ export component SidebarSectionHeader inherits Rectangle {
         // 24px full-height slot: the 3x2-dot SVG is centered on both
         // axes and stays crisp regardless of the header's number of actions.
         Rectangle {
-            width: 24px;
+            width: root.draggable ? 24px : 0px;
+            visible: root.draggable;
             height: 30px;
             Image {
                 source: @image-url("../../assets/icons/grip-horizontal.svg");
@@ -532,19 +663,32 @@ export component SidebarSectionHeader inherits Rectangle {
 // A semantic section of places. Its header exists even when its
 // model is empty (notably Network), a necessary condition for moving it.
 export component Sidebar inherits Rectangle {
+    in property <bool> interactive-drag: true;
+    in property <bool> item-draggable: true;
     in property <[SidebarPlace]> places;
     in property <int> section-code;
     in property <string> title;
-    in property <bool> collapsed: false;
+    in-out property <bool> collapsed: false;
     in property <bool> header-visible: true;
     in property <bool> reorder-drag-active: false;
     in property <int> reorder-drag-source: -1;
     in property <bool> item-drag-active: false;
     /// Width of the side panel, forwarded to the rows — see `SidebarItem`.
     in property <length> panel-width;
+    // The places of this section unfold their subfolders: every row gets the
+    // chevron column, and a chevron click reports (place path, folder path).
+    in property <bool> tree: false;
+    callback place-toggle(string, string);
+    // Folder of the active view, so its row reads as the current one.
+    in property <string> current-path;
     callback place-clicked(string, int);   // (path, kind)
     callback place-middle-clicked(string, int);   // (path, kind) → new tab
-    callback place-right-clicked(string, int, bool, bool, string, length, length);   // (path, kind, removable, hotplug, device, x, y)
+    // (path, kind, removable, hotplug, device, place, x, y). `place` is false
+    // for a subfolder unfolded under a place, which cannot be hidden alone.
+    callback place-right-clicked(string, int, bool, bool, string, bool, length, length);
+    /// See `SidebarSectionHeader`.
+    in property <int> hidden-count: 0;
+    callback section-menu-requested(length, length, bool);
     callback place-drag-started(length, length);
     callback place-drag-moved(length, length);
     callback place-drag-dropped(string, int, length, length);
@@ -560,10 +704,13 @@ export component Sidebar inherits Rectangle {
         padding: 0px;
         spacing: 0px;
         if root.header-visible : SidebarSectionHeader {
+            draggable: root.interactive-drag;
             section-code: root.section-code;
             label: root.title;
             collapsed: root.collapsed;
             reorder-drag-active: root.reorder-drag-active;
+            hidden-count: root.hidden-count;
+            menu-requested(x, y, list) => { root.section-menu-requested(x, y, list); }
             toggled => { root.section-toggled(); }
             drag-started(section, x, y) => { root.section-drag-started(section, x, y); }
             drag-moved(section, x, y) => { root.section-drag-moved(section, x, y); }
@@ -595,11 +742,8 @@ export component Sidebar inherits Rectangle {
                     padding-right: 6px;
                     padding-top: 2px;
                     place-item := SidebarItem {
-                        label: p.kind == 1 ? Strings.sidebar-home
-                            : p.kind == 3 ? Strings.sidebar-trash
-                            : (p.kind == 2 && p.label == "") ? Strings.sidebar-root
-                            : p.label;
-                        draggable: p.path != ""
+                        label: SidebarText.place-label(p.kind, p.label);
+                        draggable: root.interactive-drag && root.item-draggable && p.path != ""
                             && (p.kind == 0 || p.kind == 1 || p.kind == 2 || p.kind == 4);
                         drag-active: root.item-drag-active;
                         kind: p.kind;
@@ -609,9 +753,17 @@ export component Sidebar inherits Rectangle {
                         space-text-short: p.space-text-short;
                         space-hint: p.space-hint;
                         panel-width: root.panel-width;
+                        tree: root.tree;
+                        depth: p.depth;
+                        expandable: p.expandable;
+                        expanded: p.expanded;
+                        loading: p.loading;
+                        current: root.current-path != "" && p.path == root.current-path
+                            && (p.kind == 0 || p.kind == 1 || p.kind == 2 || p.kind == 4);
+                        toggle-expanded => { root.place-toggle(p.root, p.path); }
                         clicked => { root.place-clicked(p.path, p.kind); }
                         middle-clicked => { root.place-middle-clicked(p.path, p.kind); }
-                        right-clicked(x, y) => { root.place-right-clicked(p.path, p.kind, p.removable, p.hotplug, p.device, x, y); }
+                        right-clicked(x, y) => { root.place-right-clicked(p.path, p.kind, p.removable, p.hotplug, p.device, p.depth == 0, x, y); }
                         drag-started(x, y) => { root.place-drag-started(x, y); }
                         drag-moved(x, y) => { root.place-drag-moved(x, y); }
                         drag-dropped(x, y) => { root.place-drag-dropped(p.path, p.kind, x, y); }
@@ -670,12 +822,15 @@ component RailBtn inherits Rectangle {
     }
 }
 
-// Always-visible vertical activity rail: "Places" panel toggle
-// at the top and system actions (Workspaces, Settings) at the bottom.
+// Fixed navigation actions above a separately scrolling quick launch region.
 export component ActivityRail inherits Rectangle {
     // Left panel: 0 collapsed · 1 open (Places + Favorites unified).
     in property <int> left-panel;
     in property <MenuShortcuts> shortcuts;
+    in property <[QuicklaunchEntry]> quicklaunch-entries;
+    in property <string> quicklaunch-current;
+    in property <bool> quicklaunch-enabled: true;
+    callback load-pinned(string);
     callback toggle-places();
     callback open-workspaces();
     callback open-settings();
@@ -707,20 +862,33 @@ export component ActivityRail inherits Rectangle {
             Rectangle { y: 4px; height: 1px; background: Tokens.hairline; }
         }
         RailBtn {
-            icon: @image-url("../../assets/icons/workspaces.svg");
-            tooltip: Strings.ws-tooltip
-                + (root.shortcuts.open-workspaces != ""
-                    ? "  (" + root.shortcuts.open-workspaces + ")" : "");
-            clicked => { root.open-workspaces(); }
-        }
-        RailBtn {
             icon: @image-url("../../assets/icons/gear.svg");
             tooltip: Strings.settings-tooltip
                 + (root.shortcuts.open-settings != ""
                     ? "  (" + root.shortcuts.open-settings + ")" : "");
             clicked => { root.open-settings(); }
         }
-        // Spacer: takes up the bottom of the rail (buttons grouped at the top).
-        Rectangle { vertical-stretch: 1; }
+        // Workspaces sits last, next to the quick launch buttons below that
+        // load them.
+        RailBtn {
+            icon: @image-url("../../assets/icons/workspaces.svg");
+            tooltip: Strings.ws-tooltip
+                + (root.shortcuts.open-workspaces != ""
+                    ? "  (" + root.shortcuts.open-workspaces + ")" : "");
+            clicked => { root.open-workspaces(); }
+        }
+        if root.quicklaunch-entries.length > 0: Rectangle {
+            height: 9px;
+            Rectangle { x: 0px; y: 4px; height: 1px; background: Tokens.hairline; }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            if root.quicklaunch-entries.length > 0: WorkspaceQuicklaunchRail {
+                x: -6px; y: 0px; width: 48px; height: parent.height;
+                entries: root.quicklaunch-entries; current: root.quicklaunch-current;
+                enabled: root.quicklaunch-enabled;
+                activate(id) => { root.load-pinned(id); }
+            }
+        }
     }
 }

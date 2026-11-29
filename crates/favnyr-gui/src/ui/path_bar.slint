@@ -1,0 +1,712 @@
+import { ListView } from "std-widgets.slint";
+import { Crumb } from "types.slint";
+import { MenuItem } from "menus.slint";
+import { ScrollHandle } from "widgets/scroll.slint";
+import { Strings } from "strings.slint";
+import { Theme, Tokens } from "theme.slint";
+import { TextMetrics } from "globals.slint";
+import { EditTextInput } from "controls.slint";
+
+// Shared path navigation and editing. The owner handles navigation and menus.
+export component PathBar inherits Rectangle {
+    in property <bool> enabled: true;
+    in property <string> current-path;
+    in property <[Crumb]> crumbs;
+    in property <bool> read-only;
+    in property <string> display-label;
+    in-out property <bool> path-edit-mode;
+    in-out property <string> url-edit-text;
+    in property <bool> url-menu-open;
+    in property <int> url-copy-serial;
+    in property <int> url-paste-serial;
+    callback interacted();
+    callback editor-focused();
+    callback activated();
+    callback request-focus();
+    callback close-ctx-menu();
+    callback open-url-menu(length, length);
+    callback navigate-to(string);
+    // ----- Completion while a path is being typed -----
+    /// The folders offered for what is being spelled out, as whole addresses
+    /// ready to navigate to. Empty whenever there is nothing to offer, which
+    /// is what hides the list the owner draws under the bar.
+    in property <[string]> suggestions;
+    /// The agreed-upon rest of the name, drawn in a dimmer ink behind the
+    /// caret. Empty when the only completion left would respell what the user
+    /// has already written.
+    in property <string> suggestion-ghost;
+    /// Whether a key can complete the name any further.
+    in property <bool> suggestion-can-complete;
+    /// Which offer the keyboard is on, `-1` for none. Shared with the owner,
+    /// which draws the list and highlights that row.
+    in-out property <int> suggestion-index: -1;
+    /// The owner rewrote the text itself: the caret belongs at its end, where
+    /// the user was typing. Same broadcast idiom as the copy and paste
+    /// counters below, for the same reason.
+    in property <int> url-caret-serial;
+    /// An offer was taken in the list, which the owner draws and the bar
+    /// never sees. The owner navigates; the bar has only to stop editing, and
+    /// only the one that was being edited has anything to stop.
+    in property <int> url-chosen-serial;
+    /// The text changed under the keyboard.
+    callback text-typed(string);
+    /// Where the list belongs: under the bar, as wide as it, in window
+    /// coordinates. Reported again whenever the bar moves or is resized, so a
+    /// list already on show follows its bar rather than staying where it
+    /// opened.
+    callback list-geometry(length, length, length);
+    property <length> bar-x: root.absolute-position.x;
+    property <length> bar-bottom: root.absolute-position.y + root.height;
+    property <length> bar-width: root.width;
+    function follow-bar() {
+        if (root.suggestions.length > 0) {
+            root.list-geometry(root.bar-x, root.bar-bottom, root.bar-width);
+        }
+    }
+    changed bar-x => { root.follow-bar(); }
+    changed bar-bottom => { root.follow-bar(); }
+    changed bar-width => { root.follow-bar(); }
+    /// Write as much of the name as the offers agree on.
+    callback complete-requested();
+    /// Offer the folders inside the one the line names, when it has any.
+    callback browse-requested();
+    /// The keyboard moved onto an offer: it becomes the one drawn and the one
+    /// the completion key takes, exactly as one under the pointer does.
+    callback suggestion-pointed(string);
+    /// Nothing is being spelled out any more, by choice or because the bar
+    /// left edit mode.
+    callback suggestions-dismissed();
+    /// Takes an offer: the bar stops editing and the owner navigates, exactly
+    /// as a path typed in full and confirmed would.
+    function take-suggestion(path: string) {
+        root.suggestion-index = -1;
+        root.path-edit-mode = false;
+        root.editor-focused();
+        root.activated();
+        root.navigate-to(path);
+        root.request-focus();
+    }
+    changed url-chosen-serial => {
+        if (root.path-edit-mode) {
+            root.suggestion-index = -1;
+            root.cancel-address-edit();
+        }
+    }
+    // Leaving edit mode, whichever way, leaves nothing to complete.
+    changed path-edit-mode => {
+        if (!root.path-edit-mode) {
+            root.suggestion-index = -1;
+            root.suggestions-dismissed();
+        }
+    }
+    // Path bar edit mode: false = clickable breadcrumbs,
+    // true = TextInput. Local to the panel, toggled by clicking empty area / Enter / Escape.
+    // The field is created conditionally. Its focus and selection are applied
+    // on the next event-loop turn, after the edit widget exists.
+    property <bool> address-select-pending: false;
+    /// Same deferral, for the variant that leaves the path alone.
+    property <bool> address-caret-end-pending: false;
+    /// Where the caret sits inside the field, measured from the start of the
+    /// text. The offered rest of a name is only drawn when the caret is at the
+    /// end of the line, and this is what says so without asking the field for
+    /// an offset it does not publish.
+    property <length> caret-x;
+    /// Shared by both entry points: creates the field and fills it. What
+    /// happens to the caret afterwards is the caller's choice.
+    public function open-address-editor() {
+        if (root.read-only) { root.interacted(); return; }
+        let path: string = root.current-path;
+        root.interacted();
+        root.url-edit-text = path;
+        root.path-edit-mode = true;
+    }
+    /// Ctrl+L: opens the path with the caret at its end, to edit it on the
+    /// fly, and offers the folders it holds when it has any.
+    public function browse-address() {
+        if (root.read-only) { root.interacted(); return; }
+        root.edit-address-at-end();
+        root.list-geometry(root.bar-x, root.bar-bottom, root.bar-width);
+        root.browse-requested();
+    }
+    /// Opens the path with the whole of it selected, so the next keystroke
+    /// replaces it. The empty part of the bar and the menu both mean
+    /// "I am going somewhere else".
+    public function edit-address() {
+        root.open-address-editor();
+        root.address-select-pending = true;
+    }
+    /// Opens the path with the caret at its end and nothing selected, so the
+    /// next keystroke appends. A left click on a separator means "I want to
+    /// carry on from here", which is a different intent and deserves a
+    /// different result.
+    public function edit-address-at-end() {
+        root.open-address-editor();
+        root.address-caret-end-pending = true;
+    }
+    public function edit-address-menu(mx: length, my: length) {
+        root.edit-address();
+        root.open-url-menu(mx, my);
+    }
+    // Toolbar controls do not necessarily take keyboard focus. Cancel the
+    // draft explicitly before their action and discard deferred editor focus.
+    public function cancel-address-edit() {
+        root.address-select-pending = false;
+        root.address-caret-end-pending = false;
+        if (root.path-edit-mode) {
+            root.path-edit-mode = false;
+            root.close-ctx-menu();
+            root.request-focus();
+        }
+    }
+    // Visual frame (background + rounded corners) WITHOUT clip: a clip with
+    // border-radius forces an offscreen layer rendered at a
+    // fractional size → VERY BLURRY URL bar. The clip is carried by
+    // the inner rectangular wrapper (scissor, crisp).
+    background: Theme.alternate-background;
+    border-radius: 4px;
+    border-width: root.path-edit-mode ? 1px : 0;
+    border-color: Theme.accent-background;
+
+    url-clip := Rectangle {
+    width: 100%;
+    height: 100%;
+    clip: true;
+
+    // --- DISPLAY mode: breadcrumbs ---
+    if root.read-only : TouchArea {
+        enabled: root.enabled;
+        clicked => { root.interacted(); }
+        Text {
+            x: 8px; y: 0px; width: max(0px, parent.width - 16px); height: parent.height;
+            text: root.display-label; font-size: 12px;
+            color: Theme.foreground.with-alpha(0.65); overflow: elide;
+            horizontal-alignment: left; vertical-alignment: center;
+        }
+    }
+    if !root.path-edit-mode && !root.read-only : TouchArea {
+        enabled: root.enabled;
+        // Click on the empty area (not on a segment) → edit mode.
+        clicked => {
+            root.edit-address();
+        }
+        // Right-click → enters edit mode (pre-filled field) + Paste/Copy
+        // menu, so "Paste" fills the field.
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down
+                    && ev.button == PointerEventButton.right) {
+                root.edit-address-menu(
+                    self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y);
+            }
+        }
+        // The trail is kept END-aligned as soon as it overflows.
+        // A view narrowed by its splitter then hides the start of
+        // the path instead of its last segments, the folder being
+        // looked at is what identifies the view, the drive it sits
+        // on rarely is.
+        crumbs-flick := Flickable {
+            width: parent.width;
+            height: parent.height;
+            content-width: max(self.width, crumbs-row.preferred-width);
+            content-height: self.height;
+            interactive: false;
+            // Zero while the trail fits, so a wide view keeps it
+            // against the left edge exactly as before. Nothing else
+            // writes this property, and `crumbs-row` never reads it,
+            // so the binding cannot feed back into the layout that
+            // produces it.
+            content-x: min(0px, self.width - self.content-width);
+
+            crumbs-row := HorizontalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                spacing: 0px;
+                alignment: start;
+                for crumb[ci] in root.crumbs : HorizontalLayout {
+                    spacing: 0px;
+                    // "›" separator between segments (not before the first).
+                    if ci > 0 : Rectangle {
+                        width: 16px;
+                        Image {
+                            source: @image-url("../../assets/icons/chevron-right.svg");
+                            width: 11px;
+                            height: 11px;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            colorize: Theme.foreground.with-alpha(0.4);
+                        }
+                        TouchArea {
+        enabled: root.enabled;
+                            // A separator is not a destination, so a
+                            // left click on it opens the path for
+                            // editing. Unlike every other way in, it
+                            // selects nothing and leaves the caret at
+                            // the end: clicking between two segments
+                            // reads as carrying on from the current
+                            // path, not as replacing it.
+                            //
+                            // It has to say so itself. This area
+                            // exists for the right-click menu, and a
+                            // TouchArea swallows every button it is
+                            // given, so without a handler the click
+                            // would not reach the catch-all behind
+                            // the trail either.
+                            clicked => {
+                                root.edit-address-at-end();
+                            }
+                            pointer-event(ev) => {
+                                if (ev.kind == PointerEventKind.down
+                                        && ev.button == PointerEventButton.right) {
+                                    root.edit-address-menu(
+                                        self.absolute-position.x + self.mouse-x,
+                                        self.absolute-position.y + self.mouse-y);
+                                }
+                            }
+                        }
+                    }
+                    crumb-rect := Rectangle {
+                        height: parent.height;
+                        border-radius: 3px;
+                        background: crumb-touch.has-hover
+                            ? Theme.accent-background.with-alpha(0.18)
+                            : transparent;
+                        HorizontalLayout {
+                            padding-left: 5px;
+                            padding-right: 5px;
+                            Text {
+                                text: crumb.label;
+                                font-size: 12px;
+                                color: Theme.foreground;
+                                vertical-alignment: center;
+                            }
+                        }
+                        crumb-touch := TouchArea {
+        enabled: root.enabled;
+                            clicked => {
+                                let path: string = crumb.path;
+                                root.interacted();
+                                root.navigate-to(path);
+                            }
+                            pointer-event(ev) => {
+                                if (ev.kind == PointerEventKind.down
+                                        && ev.button == PointerEventButton.right) {
+                                    root.edit-address-menu(
+                                        self.absolute-position.x + self.mouse-x,
+                                        self.absolute-position.y + self.mouse-y);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- EDIT mode: TextInput + "confirm" button on the right ---
+    if root.path-edit-mode : Rectangle {
+        Timer {
+            interval: 1ms;
+            running: root.address-select-pending || root.address-caret-end-pending;
+            triggered => {
+                url-input.focus();
+                if (root.address-select-pending) {
+                    url-input.select-all();
+                } else {
+                    // Both offsets at the very end leaves a caret
+                    // and no selection. The offsets are counted in
+                    // bytes, which is why the length comes from
+                    // Rust and not from `character-count`.
+                    url-input.set-selection-offsets(
+                        TextMetrics.byte-length(url-input.text),
+                        TextMetrics.byte-length(url-input.text));
+                }
+                root.address-select-pending = false;
+                root.address-caret-end-pending = false;
+            }
+        }
+        // Right-click thread BEHIND the TextInput: the latter only
+        // handles the left button (cursor/selection), so the
+        // right-click falls through here → Paste/Copy menu.
+        TouchArea {
+        enabled: root.enabled;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down
+                        && ev.button == PointerEventButton.right) {
+                    root.open-url-menu(
+                        self.absolute-position.x + self.mouse-x,
+                        self.absolute-position.y + self.mouse-y);
+                }
+            }
+        }
+        // The field is wider than its frame as soon as the path
+        // overflows, so it lives in a viewport that follows the
+        // caret. Without this, extending a selection past the
+        // right edge selects text that stays invisible. The
+        // rename field gets the same behaviour from `LineEdit`,
+        // whose chrome would be out of place inside this bar.
+        url-flick := Flickable {
+            x: 8px;
+            y: 0;
+            // Leaves room for the confirm button (28px) on the right.
+            width: parent.width - 8px - 30px;
+            height: parent.height;
+            // Dragging scrolls the text selection, never the
+            // viewport: the caret alone drives it.
+            interactive: false;
+            content-width: max(self.width, url-input.preferred-width);
+            content-height: self.height;
+            url-input := EditTextInput {
+                enabled: root.enabled;
+                width: parent.content-width;
+                height: parent.height;
+                // Keeps the caret inside the frame. `content-x` is
+                // negative or zero, so the caret sits on screen at
+                // `cursor.x + content-x`.
+                cursor-position-changed(cursor) => {
+                    root.caret-x = cursor.x;
+                    if (cursor.x + url-flick.content-x < 0px) {
+                        url-flick.content-x = -cursor.x;
+                    } else if (cursor.x + url-flick.content-x
+                            > url-flick.width - 2px) {
+                        url-flick.content-x =
+                            url-flick.width - 2px - cursor.x;
+                    }
+                }
+                // Shared text (initialized to the current path on entering
+                // edit mode; replaceable via "Paste").
+                text <=> root.url-edit-text;
+                font-size: 12px;
+                color: Theme.foreground;
+                single-line: true;
+                vertical-alignment: center;
+                selection-background-color: Theme.accent-background.with-alpha(0.5);
+                selection-foreground-color: Theme.foreground;
+                init => {
+                    self.copy-seen = root.url-copy-serial;
+                    self.paste-seen = root.url-paste-serial;
+                    self.caret-seen = root.url-caret-serial;
+                }
+                // Typing is what brings the offers up: a path put there by
+                // Ctrl+L or by the menu is not someone spelling a name out.
+                // The list belongs under the bar, in window coordinates,
+                // since whoever draws it is the window and not this bar.
+                edited => {
+                    root.suggestion-index = -1;
+                    root.list-geometry(root.bar-x, root.bar-bottom, root.bar-width);
+                    root.text-typed(self.text);
+                }
+                // The owner rewrote the line: the caret goes to its end, the
+                // only place that still means anything once the text moved
+                // under it.
+                property <int> caret-seen;
+                property <int> caret-request: root.url-caret-serial;
+                changed caret-request => {
+                    if (self.caret-request > self.caret-seen) {
+                        self.caret-seen = self.caret-request;
+                        self.set-selection-offsets(
+                            TextMetrics.byte-length(self.text),
+                            TextMetrics.byte-length(self.text));
+                    }
+                }
+                // "Copy" in the URL menu acts on the SELECTION, like
+                // this field's own Ctrl+C, copying the whole path
+                // whatever was highlighted made selecting part of it
+                // pointless. Only the field knows its selection, and
+                // the menu lives at window level, out of reach of it;
+                // the menu therefore bumps a counter and the field
+                // acts on it. Same broadcast idiom as `Dismiss`.
+                //
+                // The snapshot taken on entry keeps edit mode from
+                // copying on its own: only a counter that moved after
+                // the field became active is a request.
+                property <int> copy-seen;
+                property <int> copy-request: root.url-copy-serial;
+                changed copy-request => {
+                    if (self.copy-request > self.copy-seen) {
+                        self.copy-seen = self.copy-request;
+                        self.copy();
+                    }
+                }
+                // Same reasoning for "Paste": handing the clipboard to
+                // the field through its text replaced the whole line,
+                // where the toolkit's own paste drops it at the caret
+                // and replaces just the selection, what every text
+                // field does, and what Ctrl+V here already did.
+                property <int> paste-seen;
+                property <int> paste-request: root.url-paste-serial;
+                changed paste-request => {
+                    if (self.paste-request > self.paste-seen) {
+                        self.paste-seen = self.paste-request;
+                        self.paste();
+                    }
+                }
+                // Focus loss → exits edit mode without navigating
+                // ("cancel on blur"). BUT not if the URL menu is
+                // open (right-click → menu): we must stay in edit mode
+                // so "Paste" fills the field.
+                changed has-focus => {
+                    if (self.has-focus) {
+                        root.editor-focused();
+                    } else if (!root.url-menu-open) {
+                        root.path-edit-mode = false;
+                    }
+                }
+                accepted => {
+                    let path: string = self.text;
+                    root.path-edit-mode = false;
+                    root.editor-focused();
+                    root.activated();
+                    root.navigate-to(path);
+                    root.request-focus();
+                }
+                key-pressed(event) => {
+                    if (event.text == Key.Escape) {
+                        // A list standing under the bar is what Escape
+                        // puts away first; the address is still being
+                        // written, and a second Escape leaves it.
+                        if (root.suggestions.length > 0) {
+                            root.suggestion-index = -1;
+                            root.suggestions-dismissed();
+                            return accept;
+                        }
+                        root.path-edit-mode = false;
+                        root.request-focus();
+                        return accept;
+                    }
+                    // A field being written into never hands Tab to the
+                    // focus chain: here it spells out the rest of a name.
+                    // Shift+Tab is left alone, it belongs to whoever walks
+                    // the window backwards.
+                    if (event.text == Key.Tab && !event.modifiers.shift) {
+                        if (root.suggestion-can-complete) {
+                            root.complete-requested();
+                        }
+                        return accept;
+                    }
+                    if (root.suggestions.length > 0) {
+                        // The list wraps at both ends, as a menu does. The
+                        // row reached is pointed at, so Tab takes it as it
+                        // would take a row under the pointer.
+                        if (event.text == Key.DownArrow) {
+                            root.suggestion-index =
+                                root.suggestion-index + 1 >= root.suggestions.length
+                                    ? 0 : root.suggestion-index + 1;
+                            root.suggestion-pointed(root.suggestions[root.suggestion-index]);
+                            return accept;
+                        }
+                        if (event.text == Key.UpArrow) {
+                            root.suggestion-index = root.suggestion-index <= 0
+                                ? root.suggestions.length - 1
+                                : root.suggestion-index - 1;
+                            root.suggestion-pointed(root.suggestions[root.suggestion-index]);
+                            return accept;
+                        }
+                        // Enter on a highlighted offer goes there; with
+                        // nothing highlighted it still means the text as
+                        // written, which the field's own handler takes.
+                        if (event.text == Key.Return && root.suggestion-index >= 0) {
+                            root.take-suggestion(root.suggestions[root.suggestion-index]);
+                            return accept;
+                        }
+                    }
+                    // Shared editing shortcuts (see EditTextInput):
+                    // this field overrides `key-pressed`, so it must
+                    // call them explicitly.
+                    if (self.edit-shortcut(event)) { return accept; }
+                    return reject;
+                }
+            }
+            // Where the typed text stops. The field stretches to its
+            // viewport, so its own width says nothing about that; this
+            // copy carries the same font and is never painted.
+            ghost-measure := Text {
+                x: 0px;
+                y: 0px;
+                visible: false;
+                text: root.url-edit-text;
+                font-size: 12px;
+            }
+            // The rest of the name, offered behind the caret in a dimmer
+            // ink. Drawn only while the caret sits where the text ends:
+            // anywhere else it would continue a line nobody is writing.
+            if root.suggestion-ghost != ""
+                    && root.caret-x - ghost-measure.preferred-width < 1.5px
+                    && ghost-measure.preferred-width - root.caret-x < 1.5px : Text {
+                x: ghost-measure.preferred-width;
+                y: 0px;
+                width: max(0px, parent.content-width - self.x);
+                height: parent.height;
+                text: root.suggestion-ghost;
+                font-size: 12px;
+                color: Theme.foreground.with-alpha(0.45);
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        // "Confirm" button: applies the entered path and exits
+        // edit mode (equivalent to Enter), clickable.
+        Rectangle {
+            width: 22px;
+            height: 22px;
+            x: parent.width - 26px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            background: validate-touch.has-hover
+                ? Theme.accent-background
+                : Theme.accent-background.with-alpha(0.85);
+            Image {
+                source: @image-url("../../assets/icons/check.svg");
+                width: 13px;
+                height: 13px;
+                colorize: Theme.accent-foreground;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            validate-touch := TouchArea {
+        enabled: root.enabled;
+                mouse-cursor: pointer;
+                clicked => {
+                    let path: string = url-input.text;
+                    root.path-edit-mode = false;
+                    root.editor-focused();
+                    root.activated();
+                    root.close-ctx-menu();
+                    root.navigate-to(path);
+                    root.request-focus();
+                }
+            }
+        }
+        // A click on the editing field is consumed by TextInput.
+        // While its context menu is open, the first click dismisses
+        // the menu, as it does over the rest of the window.
+        if root.url-menu-open : TouchArea {
+        enabled: root.enabled;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down
+                        && ev.button == PointerEventButton.left) {
+                    root.close-ctx-menu();
+                } else if (ev.kind == PointerEventKind.down
+                        && ev.button == PointerEventButton.right) {
+                    root.open-url-menu(
+                        self.absolute-position.x + self.mouse-x,
+                        self.absolute-position.y + self.mouse-y);
+                }
+            }
+        }
+    }
+    } // closes url-clip (rectangular clip wrapper = crisp)
+}
+
+// The folders offered under the address bar while a name is being spelled
+// out. The window draws it, not the bar: a bar lives inside a view that clips
+// its own content, and this has to stand above everything around it.
+export component PathSuggestions inherits Rectangle {
+    /// Whole addresses, ready to navigate to, in listing order.
+    in property <[string]> entries;
+    /// The row the keyboard is on, `-1` while only the pointer is involved.
+    in property <int> index;
+    callback chosen(string);
+    /// A row came under the pointer, or left it. The row is named in both
+    /// cases: sliding from one to the next reports them in no fixed order,
+    /// and only the owner of the ghost may give it back.
+    callback hovered(string, bool);
+    property <length> row-height: 26px;
+    /// Eight rows at most, and the rest scrolls: a list that grew with the
+    /// folder would cover the view it is meant to help reach.
+    height: min(root.entries.length, 8) * root.row-height + 8px;
+    background: Theme.background;
+    border-radius: Tokens.radius-overlay;
+    border-width: 1px;
+    border-color: Theme.border;
+    drop-shadow-blur: 18px;
+    drop-shadow-color: Theme.shadow.with-alpha(0.25);
+    drop-shadow-offset-y: 4px;
+    // Absorbs what lands between rows, which would otherwise reach the view
+    // underneath and take the keyboard away from the field.
+    TouchArea { }
+    // The highlighted row follows the keyboard into view.
+    changed index => {
+        if (root.index >= 0) {
+            let top: length = root.index * root.row-height;
+            if (top < -list.content-y) {
+                list.content-y = -top;
+            } else if (top + root.row-height > -list.content-y + list.visible-height) {
+                list.content-y = list.visible-height - top - root.row-height;
+            }
+        }
+    }
+    list := ListView {
+        x: 4px;
+        y: 4px;
+        width: parent.width - 8px;
+        height: parent.height - 8px;
+        content-width: self.visible-width;
+        horizontal-scrollbar-policy: always-off;
+        vertical-scrollbar-policy: always-off;
+        for entry[i] in root.entries : Rectangle {
+            height: root.row-height;
+            border-radius: Tokens.radius-row;
+            background: i == root.index
+                ? Theme.accent-background.with-alpha(0.25)
+                : (row-touch.has-hover ? Theme.alternate-background : transparent);
+            Text {
+                x: 8px;
+                y: 0px;
+                width: max(0px, parent.width - 16px);
+                height: parent.height;
+                text: entry;
+                font-size: 12px;
+                color: Theme.foreground;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            row-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.chosen(entry); }
+                // A `changed` on a repeated row is costly enough to need a
+                // reason: which row the pointer is on cannot be decided
+                // anywhere but on the row, and this list holds eight rows at
+                // a time, for the few seconds a path is being typed.
+                changed has-hover => { root.hovered(entry, self.has-hover); }
+            }
+        }
+    }
+    ScrollHandle {
+        x: parent.width - self.width - 2px;
+        y: 4px;
+        width: 14px;
+        height: parent.height - 8px;
+        visible: list.content-height > list.visible-height;
+        extent: list.content-height;
+        page: list.visible-height;
+        offset <=> list.content-y;
+    }
+}
+
+export component PathEditMenu inherits Rectangle {
+    callback copy();
+    callback paste();
+            width: 220px;
+            height: 64px;
+            background: Theme.background;
+            border-radius: Tokens.radius-overlay;
+            border-width: 1px;
+            border-color: Theme.border;
+            drop-shadow-blur: 18px;
+            drop-shadow-color: Theme.shadow.with-alpha(0.25);
+            drop-shadow-offset-y: 4px;
+            TouchArea { }
+            VerticalLayout {
+                padding: 4px;
+                spacing: 0px;
+                MenuItem {
+                    label: Strings.ctx-copy;     // "Copy"
+                    clicked => { root.copy(); }
+                }
+                MenuItem {
+                    label: Strings.ctx-paste;    // "Paste"
+                    clicked => { root.paste(); }
+                }
+            }
+}

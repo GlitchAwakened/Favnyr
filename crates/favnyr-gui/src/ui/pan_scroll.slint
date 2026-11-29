@@ -1,0 +1,18 @@
+// Held middle-button scrolling uses one timer per view, never per item.
+export component PanScroll inherits Rectangle {
+    in-out property <bool> active;
+    in property <length> origin-x;
+    in property <length> origin-y;
+    in property <length> current-x;
+    in property <length> current-y;
+    callback scroll(length, length);
+    width: 0px; height: 0px;
+    pure function velocity(delta: length) -> length {
+        (delta > 10px ? delta - 10px : delta < -10px ? delta + 10px : 0px) / -6
+    }
+    Timer {
+        interval: 16ms;
+        running: root.active;
+        triggered => { root.scroll(root.velocity(root.current-x - root.origin-x), root.velocity(root.current-y - root.origin-y)); }
+    }
+}

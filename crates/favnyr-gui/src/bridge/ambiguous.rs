@@ -47,7 +47,6 @@ impl Default for Resolution {
 }
 
 impl Resolution {
-    #[cfg(windows)]
     pub(super) fn kind(self) -> FileKind {
         self.kind
     }

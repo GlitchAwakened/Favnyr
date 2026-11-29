@@ -22,8 +22,26 @@ const MAX_DECODE_PIXELS: u64 = 80_000_000;
 /// above (80 Mpx in RGBA8 needs ~320 MB, plus room for the decoder's own
 /// scratch). Best-effort by design, hence the strict check beside it.
 const MAX_DECODE_ALLOC: u64 = 384 * 1024 * 1024;
+/// Adds the readers that do not ship inside `image` to its own registry, once
+/// per process.
+///
+/// JPEG XL arrives this way: registering it teaches the ordinary reader path
+/// both its extension and its two signatures, bare codestream and container.
+/// Every decode then goes through the same funnel as any other format and
+/// inherits the ceilings below, which is why no format-specific branch exists
+/// for it.
+///
+/// Called before any format detection, since that is what the signatures are
+/// for. Registration is idempotent and the call is nearly free once done.
+pub(super) fn ensure_readers() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        jxl_image_rs_integration::register_image_decoding_hook();
+    });
+}
+
 /// Limits handed to every decoder reading untrusted bytes.
-fn decode_limits() -> image::Limits {
+pub(super) fn decode_limits() -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_DECODE_ALLOC);
     limits
@@ -86,6 +104,7 @@ pub(super) fn from_encoded_bounded(
     max_px: u32,
     max_pixels: u64,
 ) -> Option<Thumbnail> {
+    ensure_readers();
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -134,9 +153,44 @@ mod tests {
         0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
     ];
 
+    /// A four by two image, lossless, as a bare JPEG XL codestream: it opens
+    /// on the two signature bytes rather than on a container, so decoding it
+    /// proves the registered signature is consulted and not just the file
+    /// extension.
+    const TINY_JXL: &[u8] = &[
+        0xff, 0x0a, 0x08, 0x70, 0x10, 0x09, 0x08, 0x02, 0x01, 0x00, 0x9c, 0x02, 0x4b, 0x18, 0x9b,
+        0x9c, 0x71, 0x84, 0x03, 0x38, 0x80, 0x03, 0x38, 0x20, 0x4a, 0xc0, 0x39, 0x05, 0x01, 0x00,
+        0x20, 0x44, 0x80, 0x08, 0x10, 0x01, 0x22, 0x40, 0xe4, 0xff, 0x91, 0x7b, 0xfa, 0x1e, 0x5a,
+        0x67, 0x57, 0x55, 0x55, 0x55, 0x25, 0x49, 0x92, 0x10, 0x50, 0x77, 0x77, 0x77, 0x77, 0x77,
+        0xff, 0xff, 0xff, 0xbf, 0x55, 0x6f, 0x66, 0x66, 0x66, 0x06, 0xfe, 0xdf, 0xbf, 0xe7, 0xbf,
+        0x87, 0xc6, 0x9c, 0x73, 0xae, 0xb5, 0xcf, 0xbd, 0x49, 0x92, 0x24, 0x04, 0x54, 0x55, 0x55,
+        0x55, 0x55, 0x55, 0xff, 0xff, 0xff, 0xcf, 0xbd, 0xaf, 0xbb, 0xbb, 0xbb, 0x1b, 0xfe, 0xdf,
+        0xbf, 0xe7, 0xbf, 0x87, 0xc6, 0x9c, 0x73, 0xae, 0xb5, 0xcf, 0xbd, 0x49, 0x92, 0x24, 0x04,
+        0x54, 0x55, 0x55, 0x55, 0x55, 0x55, 0xff, 0xff, 0xff, 0xcf, 0xbd, 0xaf, 0xbb, 0xbb, 0xbb,
+        0x1b, 0xfe, 0xdf, 0xbf, 0xe7, 0xbf, 0x87, 0xc6, 0x9c, 0x73, 0xae, 0xb5, 0xcf, 0xbd, 0x49,
+        0x92, 0x24, 0x04, 0x54, 0x55, 0x55, 0x55, 0x55, 0x55, 0xff, 0xff, 0xff, 0xcf, 0xbd, 0xaf,
+        0xbb, 0xbb, 0xbb, 0xfb, 0x02, 0x21, 0x00, 0x78, 0xe8, 0x7b, 0xe4, 0x63, 0x00, 0x00,
+    ];
+
     #[test]
     fn an_ordinary_image_still_decodes() {
         assert!(from_encoded(TINY_PNG, 256).is_some());
+    }
+
+    #[test]
+    fn a_reader_added_to_the_registry_serves_the_ordinary_decode_path() {
+        // Bounded to the image's own larger side, so the assertion reads the
+        // decoded dimensions rather than the result of a rescale.
+        let thumb = from_encoded(TINY_JXL, 4).expect("registered reader decodes");
+        assert_eq!((thumb.width, thumb.height), (4, 2));
+        // The pixel ceiling is checked on this reader as on any other: it is
+        // read from the header the decoder reports, not delegated to the
+        // decoder's own idea of a reasonable size.
+        assert!(from_encoded_bounded(TINY_JXL, 4, 1).is_none());
+        // The same registration is what makes the format previewable, so the
+        // extension list and the decoder cannot drift apart.
+        assert!(super::super::images::is_image_preview_extension("jxl"));
+        assert!(super::super::images::is_image_preview_extension("JXL"));
     }
 
     #[test]

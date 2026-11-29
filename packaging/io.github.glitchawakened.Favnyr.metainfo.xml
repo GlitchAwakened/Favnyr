@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  AppStream metadata. Software centres list, describe and remove applications
+  from this catalogue rather than from the package manager alone: without this
+  file the application is installed and usable, appears in the menu, and is
+  invisible to the graphical tools, which then cannot uninstall it either.
+
+  The file name must repeat the identifier below, which is the name every
+  software centre knows this application by. It is reverse domain name order,
+  as the specification asks, and it does not change again: changing it would
+  present the same application as a different one.
+-->
+<component type="desktop-application">
+  <id>io.github.glitchawakened.Favnyr</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Favnyr</name>
+  <summary>Modern and lightweight file manager</summary>
+  <description>
+    <p>
+      Favnyr is a lightweight file browser. At its core are workspaces:
+      separate environments that keep their own views, tabs, folders, layouts,
+      and display settings. You could have one workspace for work, another for
+      games, and another for learning a new subject, then switch between them
+      in just two clicks. Favorites remain shared and persistent across all
+      workspaces.
+    </p>
+    <p>
+      Each workspace can contain multiple split views and movable tabs. Tabs
+      can be dragged between views, detached, or dropped onto another view to
+      create a new split layout.
+    </p>
+    <p>
+      Favnyr also includes shortcuts, local and network drives, configurable
+      keyboard shortcuts, and custom commands.
+    </p>
+    <p>
+      It can also replace the system's file picker if desired (disabled by
+      default).
+    </p>
+  </description>
+  <developer id="io.github.glitchawakened">
+    <name>GlitchAwakened</name>
+  </developer>
+  <url type="homepage">https://github.com/GlitchAwakened/Favnyr</url>
+  <url type="bugtracker">https://github.com/GlitchAwakened/Favnyr/issues</url>
+  <launchable type="desktop-id">favnyr.desktop</launchable>
+  <!--
+    The link between this description and the software that provides it.
+    Catalogue data from a repository carries it, a metainfo file normally does
+    not, and without it a software centre finds the description but has no
+    package to act on: it can neither install nor remove what it is reading
+    about. Stated here so that a package installed from a file alone, outside
+    any repository, is still one those tools can manage.
+
+    A distribution that ever packages this under another name supplies its own
+    catalogue data, which takes precedence over what is written here.
+  -->
+  <pkgname>favnyr</pkgname>
+  <!--
+    The identifiers software centres formed from the desktop entry before this
+    file existed. Declaring them lets a system that knows the application
+    under either name resolve it to this component.
+  -->
+  <provides>
+    <id>favnyr</id>
+    <id>favnyr.desktop</id>
+  </provides>
+  <content_rating type="oars-1.1"/>
+</component>

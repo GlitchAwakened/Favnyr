@@ -28,11 +28,16 @@ jobs:
         include:
           - name: Linux
             os: ubuntu-latest
+            cargo_args: ""
+          - name: Linux portal
+            os: ubuntu-latest
+            cargo_args: "--features xdg-portal-filechooser-backend"
           - name: Windows
             os: windows-latest
+            cargo_args: ""
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # rustup honours rust-toolchain.toml, which already pins the channel and
       # asks for rustfmt and clippy.
@@ -54,10 +59,10 @@ jobs:
       # Warnings are errors: the project's standing rule is a clean build on
       # both platforms.
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked ${{ matrix.cargo_args }} -- -D warnings
 
       - name: Tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked ${{ matrix.cargo_args }}
 
   # Dependency policy: the offline promise, the licence allow-list and the
   # registry whitelist. A separate job because it is platform-independent —
@@ -68,7 +73,7 @@ jobs:
     name: Dependency policy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # Caches ~/.cargo/bin, so cargo-deny is compiled once and restored on
       # every later run rather than rebuilt.

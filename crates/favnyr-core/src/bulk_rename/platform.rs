@@ -99,6 +99,16 @@ pub(super) fn rename(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// Errno values a filesystem answers when it implements no rename flag at
+/// all, rather than refusing this particular rename: invalid argument, no
+/// such system call, operation not supported. The kernel hands the flags down
+/// to the filesystem, and a FUSE one whose server has no `rename2`, which is
+/// every volume served by ntfs-3g, rejects the call outright.
+#[cfg(target_os = "linux")]
+const RENAME_FLAGS_UNSUPPORTED: [i32; 3] = [22, 38, 95];
+
+/// The existence check and the rename are one OS operation wherever the
+/// filesystem can do it, so a staged name never lands on an existing entry.
 #[cfg(target_os = "linux")]
 pub(super) fn rename(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
@@ -111,15 +121,42 @@ pub(super) fn rename(from: &Path, to: &Path) -> io::Result<()> {
             flags: u32,
         ) -> i32;
     }
-    let from = std::ffi::CString::new(from.as_os_str().as_bytes())
+    let raw_from = std::ffi::CString::new(from.as_os_str().as_bytes())
         .map_err(|_| io::ErrorKind::InvalidInput)?;
-    let to = std::ffi::CString::new(to.as_os_str().as_bytes())
+    let raw_to = std::ffi::CString::new(to.as_os_str().as_bytes())
         .map_err(|_| io::ErrorKind::InvalidInput)?;
-    // AT_FDCWD and RENAME_NOREPLACE. Unsupported filesystems fail safely.
-    if unsafe { renameat2(-100, from.as_ptr(), -100, to.as_ptr(), 1) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+    // AT_FDCWD and RENAME_NOREPLACE.
+    if unsafe { renameat2(-100, raw_from.as_ptr(), -100, raw_to.as_ptr(), 1) } == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if !error
+        .raw_os_error()
+        .is_some_and(|code| RENAME_FLAGS_UNSUPPORTED.contains(&code))
+    {
+        return Err(error);
+    }
+    tracing::debug!(
+        error = %error,
+        "no atomic no-replace rename on this filesystem, checking the target first"
+    );
+    rename_checking_first(from, to)
+}
+
+/// Rename for a filesystem that rejects the atomic no-replace flag: ask, then
+/// rename. Refusing to rename there at all would be worse, since a single
+/// rename works on such a volume and a batch has to as well. Only an entry
+/// appearing between the two steps escapes the check, and the name is either
+/// a staging one this process has just made up or a target the plan validated
+/// a moment ago.
+#[cfg(target_os = "linux")]
+pub(super) fn rename_checking_first(from: &Path, to: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(to) {
+        // A link is an entry of its own, broken target or not: following it
+        // would replace whatever it happens to point at.
+        Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        Err(_) => std::fs::rename(from, to),
     }
 }
 
