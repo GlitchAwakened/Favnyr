@@ -8,6 +8,11 @@ use serde::{Deserialize, Serialize};
 
 /// Interface language. The user can change it in Settings; persisted
 /// in `config.toml` (`language = "fr"` etc.).
+///
+/// A variant that names a region needs its own `rename`: the lowercase rule
+/// below would otherwise write `pt-PT` as `ptpt`, which is neither a language
+/// tag nor readable in a configuration file. A test checks that what `code()`
+/// returns is what gets written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Lang {
@@ -15,6 +20,9 @@ pub enum Lang {
     En,
     Fr,
     Es,
+    Pt,
+    #[serde(rename = "pt-PT")]
+    PtPt,
     De,
     It,
     Ru,
@@ -23,12 +31,19 @@ pub enum Lang {
 }
 
 impl Lang {
-    /// Short ISO 639-1 identifier.
+    /// The language tag this language is stored and named by.
+    ///
+    /// A bare code is the variant the tag conventions treat as unmarked, which
+    /// follows the speaker count rather than the country of origin: `pt` is
+    /// Brazilian Portuguese, as `en` is American English. A regional variant
+    /// that cannot claim the bare code carries its region, as `pt-PT` does.
     pub fn code(self) -> &'static str {
         match self {
             Lang::En => "en",
             Lang::Fr => "fr",
             Lang::Es => "es",
+            Lang::Pt => "pt",
+            Lang::PtPt => "pt-PT",
             Lang::De => "de",
             Lang::It => "it",
             Lang::Ru => "ru",
@@ -43,6 +58,11 @@ impl Lang {
             Lang::En => "English",
             Lang::Fr => "Français",
             Lang::Es => "Español",
+            // Each catalogue is written in one variant throughout, so the
+            // selector names the variant rather than promising a neutral
+            // Portuguese neither of them delivers.
+            Lang::Pt => "Português (Brasil)",
+            Lang::PtPt => "Português (Portugal)",
             Lang::De => "Deutsch",
             Lang::It => "Italiano",
             Lang::Ru => "Русский",
@@ -57,6 +77,8 @@ impl Lang {
             Lang::En,
             Lang::Fr,
             Lang::Es,
+            Lang::Pt,
+            Lang::PtPt,
             Lang::De,
             Lang::It,
             Lang::Ru,
@@ -70,6 +92,8 @@ impl Lang {
         match code {
             "fr" => Lang::Fr,
             "es" => Lang::Es,
+            "pt" => Lang::Pt,
+            "pt-PT" => Lang::PtPt,
             "de" => Lang::De,
             "it" => Lang::It,
             "ru" => Lang::Ru,
@@ -125,6 +149,29 @@ mod tests {
     fn lang_code_round_trip() {
         for lang in Lang::all() {
             assert_eq!(Lang::from_code(lang.code()), *lang);
+        }
+    }
+
+    /// What `code()` says and what lands in `config.toml` are two different
+    /// mechanisms: one is a match arm, the other is serde's naming rule. They
+    /// agreed by luck as long as every variant was two letters, and a regional
+    /// variant breaks that luck, since the lowercase rule would write `ptpt`.
+    /// Nothing else in the code compares them, so this does.
+    #[test]
+    fn a_language_is_stored_under_the_code_it_reports() {
+        #[derive(Serialize, Deserialize)]
+        struct Holder {
+            language: Lang,
+        }
+        for &lang in Lang::all() {
+            let written = toml::to_string(&Holder { language: lang }).expect("serialised");
+            assert!(
+                written.contains(&format!("language = \"{}\"", lang.code())),
+                "{lang:?} reports {} but is written as {written:?}",
+                lang.code()
+            );
+            let read: Holder = toml::from_str(&written).expect("deserialised");
+            assert_eq!(read.language, lang);
         }
     }
 

@@ -90,7 +90,7 @@ or an optional extension change.
 
 **Properties.** The desktop's own dialog on Windows, and on Linux when the file manager is known to show one (GNOME, KDE, Cinnamon, Xfce, LXQt). Otherwise a built-in panel: type, location, sizes and dates, Unix permissions and ownership, and MD5, SHA-1, SHA-256 and SHA-512 checksums computed on request. Every value is selectable.
 
-**Languages.** English, French, Spanish, German, Italian, Russian, Simplified Chinese, and Japanese.
+**Languages.** English, French, Spanish, Portuguese (Brazilian and European), German, Italian, Russian, Simplified Chinese, and Japanese.
 
 **Themes.** Nord, Atom, Tokyo Night, Sonokai Atlantis, Catppuccin Frappé, Macchiato, Mocha, Rosé Pine, Everforest, Gruvbox Hard, Fluvy... each available in light and dark variants. You can also [create your own themes](#custom-themes).
 

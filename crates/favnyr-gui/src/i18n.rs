@@ -26,6 +26,8 @@ use crate::{MainWindow, Strings};
 const EMBED_EN: &str = include_str!("../i18n/en.toml");
 const EMBED_FR: &str = include_str!("../i18n/fr.toml");
 const EMBED_ES: &str = include_str!("../i18n/es.toml");
+const EMBED_PT: &str = include_str!("../i18n/pt.toml");
+const EMBED_PT_PT: &str = include_str!("../i18n/pt-PT.toml");
 const EMBED_DE: &str = include_str!("../i18n/de.toml");
 const EMBED_IT: &str = include_str!("../i18n/it.toml");
 const EMBED_RU: &str = include_str!("../i18n/ru.toml");
@@ -37,6 +39,8 @@ fn embedded(lang: Lang) -> &'static str {
         Lang::En => EMBED_EN,
         Lang::Fr => EMBED_FR,
         Lang::Es => EMBED_ES,
+        Lang::Pt => EMBED_PT,
+        Lang::PtPt => EMBED_PT_PT,
         Lang::De => EMBED_DE,
         Lang::It => EMBED_IT,
         Lang::Ru => EMBED_RU,
@@ -100,6 +104,8 @@ fn catalog(lang: Lang) -> &'static HashMap<String, String> {
     static EN: OnceLock<HashMap<String, String>> = OnceLock::new();
     static FR: OnceLock<HashMap<String, String>> = OnceLock::new();
     static ES: OnceLock<HashMap<String, String>> = OnceLock::new();
+    static PT: OnceLock<HashMap<String, String>> = OnceLock::new();
+    static PT_PT: OnceLock<HashMap<String, String>> = OnceLock::new();
     static DE: OnceLock<HashMap<String, String>> = OnceLock::new();
     static IT: OnceLock<HashMap<String, String>> = OnceLock::new();
     static RU: OnceLock<HashMap<String, String>> = OnceLock::new();
@@ -109,6 +115,8 @@ fn catalog(lang: Lang) -> &'static HashMap<String, String> {
         Lang::En => get(lang, &EN),
         Lang::Fr => get(lang, &FR),
         Lang::Es => get(lang, &ES),
+        Lang::Pt => get(lang, &PT),
+        Lang::PtPt => get(lang, &PT_PT),
         Lang::De => get(lang, &DE),
         Lang::It => get(lang, &IT),
         Lang::Ru => get(lang, &RU),
@@ -784,6 +792,8 @@ pub fn size_units(lang: Lang) -> favnyr_core::fs::SizeUnits<'static> {
     static EN: OnceLock<Units> = OnceLock::new();
     static FR: OnceLock<Units> = OnceLock::new();
     static ES: OnceLock<Units> = OnceLock::new();
+    static PT: OnceLock<Units> = OnceLock::new();
+    static PT_PT: OnceLock<Units> = OnceLock::new();
     static DE: OnceLock<Units> = OnceLock::new();
     static IT: OnceLock<Units> = OnceLock::new();
     static RU: OnceLock<Units> = OnceLock::new();
@@ -793,6 +803,8 @@ pub fn size_units(lang: Lang) -> favnyr_core::fs::SizeUnits<'static> {
         Lang::En => &EN,
         Lang::Fr => &FR,
         Lang::Es => &ES,
+        Lang::Pt => &PT,
+        Lang::PtPt => &PT_PT,
         Lang::De => &DE,
         Lang::It => &IT,
         Lang::Ru => &RU,
@@ -885,6 +897,8 @@ pub fn age_units(lang: Lang) -> favnyr_core::fs::AgeUnits<'static> {
     static EN: OnceLock<Units> = OnceLock::new();
     static FR: OnceLock<Units> = OnceLock::new();
     static ES: OnceLock<Units> = OnceLock::new();
+    static PT: OnceLock<Units> = OnceLock::new();
+    static PT_PT: OnceLock<Units> = OnceLock::new();
     static DE: OnceLock<Units> = OnceLock::new();
     static IT: OnceLock<Units> = OnceLock::new();
     static RU: OnceLock<Units> = OnceLock::new();
@@ -894,6 +908,8 @@ pub fn age_units(lang: Lang) -> favnyr_core::fs::AgeUnits<'static> {
         Lang::En => &EN,
         Lang::Fr => &FR,
         Lang::Es => &ES,
+        Lang::Pt => &PT,
+        Lang::PtPt => &PT_PT,
         Lang::De => &DE,
         Lang::It => &IT,
         Lang::Ru => &RU,
