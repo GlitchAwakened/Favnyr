@@ -54,6 +54,8 @@ https://github.com/user-attachments/assets/8f466e2b-7c92-453f-9fac-69893a8b3903
 
 **Workspaces.** A workspace is a saved set of views and tabs. Keep one per project and restore the whole arrangement in one click, assign it a numbered shortcut, or pin it to the left rail for quick launch. A workspace can have its own theme, independently of the global theme.
 
+https://github.com/user-attachments/assets/6201a177-ee09-4929-9982-7a2a2ea02360
+
 **Favorites.** Shared across every workspace, so your usual places do not depend on which layout is open. Drop a tab, files and folders from a view, or a drive, shortcut or network folder from the side panel onto them to add it.
 
 **Terminal.** Open one in the current folder, from the right-click menu or the keyboard. **Settings > General > Terminal** chooses which one.
@@ -65,12 +67,13 @@ So if 7-Zip is installed (7zz, 7z or 7za), Favnyr compresses and extracts withou
 - `Compress to…` opens a form where you can define : archive name, format (ZIP, 7z or TAR), compression level, and an optional password.
 - `Extract here` and `Extract to folder` work on the archive types 7-Zip reads, RAR included.
 
-
 **Keyboard.** Actions follow the usual conventions and can be rebound from Settings.
 
 **Columns.** Show, hide, resize and reorder them per view.
 
 **Group by.** Split a view into collapsible sections by name, type, extension, size or date, in the list and in the grid. Right-click the column headers, then **Group by**.
+
+https://github.com/user-attachments/assets/b8094441-cbaf-480e-8459-9cd1710e103c
 
 **List and grid.** The display menu selects the arrangement and whether to show icons or thumbnails. Each tab remembers its layout and grid size; Ctrl+wheel adjusts the size. 
 In manual order mode, drop before or after an item to reposition the selection. Manual order is turned on per folder from the columns menu.
@@ -78,6 +81,8 @@ In manual order mode, drop before or after an item to reposition the selection. 
 **Search.** Start typing to narrow a folder by name, or press Ctrl+F for the search bar, which can extend the search to subfolders.
 
 **Quick preview.** Press Space on a file, or right-click it and choose **Open preview**, to see it read-only in a tab of its own: images, PDF, texts etc (no video for now). Ctrl+wheel zooms a picture around the pointer, a double click switches between fitting and full size (full width for a PDF page), and dragging moves a zoomed picture.
+
+https://github.com/user-attachments/assets/a3b9a97c-374c-423e-ae63-d30e02f69304
 
 **Recursive folder size and date.** Off by default. Turn either on and choose a depth from 1 to 16: Favnyr then shows the real size and latest modification date of a folder's contents, computed in the background. Both metrics share a single directory walk, so enabling the two costs one pass, not two.
 
