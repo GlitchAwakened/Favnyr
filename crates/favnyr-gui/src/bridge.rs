@@ -13263,7 +13263,10 @@ fn conflict_kind(job: &PasteJob, src: &Path, target: &Path) -> ConflictKind {
     // The pasted side follows a link (a link to a folder pastes like one);
     // the existing side does not, so nothing is ever merged through a link.
     match (src.is_dir(), existing.is_dir()) {
-        (true, true) => ConflictKind::Folders,
+        (true, true) if matches!(ops::same_directory(src, target), Ok(false)) => {
+            ConflictKind::Folders
+        }
+        (true, true) => ConflictKind::RenameOnly,
         (false, false) => ConflictKind::Files,
         _ => ConflictKind::Mixed,
     }
@@ -23056,6 +23059,24 @@ mod tests {
             ConflictKind::Mixed.default_choice(),
             ConflictChoice::KeepBoth
         );
+
+        #[cfg(unix)]
+        {
+            let alias = root.join("alias");
+            std::os::unix::fs::symlink(&target, &alias).unwrap();
+            let job = PasteJob {
+                dst_dir: alias,
+                ..job
+            };
+            assert_eq!(
+                conflict_kind(
+                    &job,
+                    &target.join("folder01"),
+                    &job.dst_dir.join("folder01")
+                ),
+                ConflictKind::RenameOnly
+            );
+        }
     }
 
     #[test]

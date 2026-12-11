@@ -382,8 +382,7 @@ fn try_clone_symlink(src: &Path, dst: &Path) -> (bool, bool) {
     (created, target_is_dir)
 }
 
-/// Identity of a directory, as the copy walks use it to notice they are about
-/// to enter one they are already inside.
+/// Identity of a directory used to detect loops and self-merges.
 ///
 /// A tree of real directories cannot loop on its own, but two things make one
 /// appear: following a directory link that points back up (Windows
@@ -400,14 +399,19 @@ type DirMark = (u64, u64);
 type DirMark = PathBuf;
 
 #[cfg(unix)]
-fn dir_mark(path: &Path) -> Option<DirMark> {
+fn dir_mark(path: &Path) -> std::io::Result<DirMark> {
     use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(path).ok().map(|md| (md.dev(), md.ino()))
+    std::fs::metadata(path).map(|md| (md.dev(), md.ino()))
 }
 
 #[cfg(not(unix))]
-fn dir_mark(path: &Path) -> Option<DirMark> {
-    std::fs::canonicalize(path).ok()
+fn dir_mark(path: &Path) -> std::io::Result<DirMark> {
+    std::fs::canonicalize(path)
+}
+
+/// Checks whether two existing directory paths resolve to the same directory.
+pub fn same_directory(left: &Path, right: &Path) -> std::io::Result<bool> {
+    Ok(dir_mark(left)? == dir_mark(right)?)
 }
 
 /// The error a walk reports instead of descending into itself for ever.
@@ -491,7 +495,7 @@ fn copy_path_inner(src: &Path, dst: &Path, entered: &mut Vec<DirMark>) -> Result
     }
 
     if metadata.is_dir() {
-        let mark = dir_mark(src);
+        let mark = dir_mark(src).ok();
         if let Some(mark) = mark.as_ref()
             && entered.contains(mark)
         {
@@ -622,7 +626,7 @@ fn copy_tree_inner(
     }
 
     if md.is_dir() {
-        let mark = dir_mark(src);
+        let mark = dir_mark(src).ok();
         if let Some(mark) = mark.as_ref()
             && entered.contains(mark)
         {
@@ -683,6 +687,7 @@ fn copy_tree_inner(
 /// skipping and cancellation follow `copy_tree_progress`. A move leaves in
 /// `src` what it copied rather than renamed; the caller removes `src` once
 /// nothing was skipped, as after a copy across volumes.
+/// Each pair of folders must resolve to distinct directories before merging.
 pub fn merge_tree_progress(
     src: &Path,
     dst: &Path,
@@ -717,16 +722,17 @@ impl Merge<'_> {
         if (self.cancel)() {
             return Ok(OpStatus::Cancelled);
         }
-        let mark = dir_mark(src);
-        if let Some(mark) = mark.as_ref()
-            && entered.contains(mark)
-        {
+        let mark = dir_mark(src)?;
+        if mark == dir_mark(dst)? {
+            return Err(Error::Workspace(format!(
+                "cannot merge {} into itself",
+                src.display()
+            )));
+        }
+        if entered.contains(&mark) {
             return Err(loops_back(src));
         }
-        let marked = mark.is_some();
-        if let Some(mark) = mark {
-            entered.push(mark);
-        }
+        entered.push(mark);
         let walk = (|| -> Result<OpStatus> {
             for entry in std::fs::read_dir(src)? {
                 let entry = entry?;
@@ -742,9 +748,7 @@ impl Merge<'_> {
             }
             Ok(OpStatus::Done)
         })();
-        if marked {
-            entered.pop();
-        }
+        entered.pop();
         walk
     }
 
@@ -1808,6 +1812,34 @@ mod tests {
             assert_eq!(pasted.join("subfolder01").exists(), !moving);
             std::fs::remove_dir_all(&dir).ok();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_refuses_the_same_directory_through_a_symlinked_parent() {
+        let dir = tempdir();
+        let real = dir.join("real");
+        let alias = dir.join("alias");
+        let source = real.join("docs");
+        let target = alias.join("docs");
+        std::fs::create_dir_all(&source).unwrap();
+        write_file(&source.join("item.txt"), b"original");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+        for moving in [false, true] {
+            let result = merge_tree_progress(
+                &source,
+                &target,
+                moving,
+                &mut |_| panic!("self-merge transferred bytes"),
+                &mut |path, err| panic!("{} skipped: {err}", path.display()),
+                &mut |path| panic!("self-merge tried to discard {}", path.display()),
+                &|| false,
+            );
+            assert!(result.is_err());
+            assert_eq!(std::fs::read(source.join("item.txt")).unwrap(), b"original");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
