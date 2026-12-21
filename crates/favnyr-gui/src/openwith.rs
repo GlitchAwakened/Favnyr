@@ -1041,9 +1041,20 @@ mod imp {
         None
     }
 
-    /// File-specific icon — not implemented on Linux.
-    pub fn icon_rgba_for_path(_path: &str, _big: bool) -> Option<(Vec<u8>, u32, u32)> {
-        None
+    /// File-specific icon. Linux has no shell to ask, so a Windows program's
+    /// icon is read from the executable itself, as Windows does. `None` for
+    /// every other file, which then keeps its generic type icon.
+    pub fn icon_rgba_for_path(path: &str, big: bool) -> Option<(Vec<u8>, u32, u32)> {
+        let extension = std::path::Path::new(path).extension()?.to_str()?;
+        if !["exe", "scr", "cpl"]
+            .iter()
+            .any(|known| extension.eq_ignore_ascii_case(known))
+        {
+            return None;
+        }
+        let max_px = if big { 256 } else { 32 };
+        let icon = favnyr_core::thumbnail::from_exe(std::path::Path::new(path), max_px)?;
+        Some((icon.rgba, icon.width, icon.height))
     }
 
     /// Native file picker on Linux "in its own way": we delegate to the
@@ -1157,7 +1168,7 @@ pub fn icon_rgba_for_ext(ext: &str, big: bool) -> Option<(Vec<u8>, u32, u32)> {
 }
 
 /// Icon SPECIFIC to file `path` (embedded resources) — for types where
-/// each file carries its own icon (`.exe`…). `None` outside Windows.
+/// each file carries its own icon (`.exe`…). On Linux, programs only.
 pub fn icon_rgba_for_path(path: &str, big: bool) -> Option<(Vec<u8>, u32, u32)> {
     imp::icon_rgba_for_path(path, big)
 }
@@ -1201,6 +1212,25 @@ mod tests {
         apps.sort_by_key(|a| a.name.to_lowercase());
         let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["Archiver", "EDITOR", "viewer"]);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn only_programs_with_an_embedded_icon_get_a_file_specific_icon() {
+        let dir = std::env::temp_dir().join(format!("favnyr-ow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A broken program file and an ordinary document: neither yields an
+        // icon, so both keep their generic type icon.
+        let broken = dir.join("broken.EXE");
+        std::fs::write(&broken, b"MZ not really an executable").unwrap();
+        let text = dir.join("notes.txt");
+        std::fs::write(&text, b"hello").unwrap();
+        for big in [false, true] {
+            assert!(imp::icon_rgba_for_path(broken.to_str().unwrap(), big).is_none());
+            assert!(imp::icon_rgba_for_path(text.to_str().unwrap(), big).is_none());
+        }
+        assert!(imp::icon_rgba_for_path("", false).is_none());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[cfg(not(windows))]

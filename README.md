@@ -118,6 +118,8 @@ and `.af`) receive the same lightweight treatment.
 
 MP3 and FLAC files (`.mp3`, `.flac`) display their embedded cover art. A track without embedded artwork simply keeps the normal audio icon.
 
+Windows programs (`.exe`) show their own embedded icon on Linux. A program without one keeps the normal application icon.
+
 3D files `.blend`, `.3mf`, `.stl`, `.glb`, `.gltf`, `.obj` thumbnails are supported. 7-Zip is only necessary for a **compressed** `.blend`.
 
 Videos (`.mp4`, `.mkv`, `.mov`, `.avi`, `.webm`, `.wmv`, `.flv`, `.m4v`, `.mpg`, `.mpeg`, `.ts`, `.3gp`) and PDFs get a thumbnail too, through a different route on each system:

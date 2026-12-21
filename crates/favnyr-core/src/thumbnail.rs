@@ -13,6 +13,7 @@ use crate::fs::FileKind;
 mod affinity;
 mod audio;
 mod decode;
+mod exe;
 mod gltf;
 mod images;
 mod mesh;
@@ -29,6 +30,7 @@ mod test_support;
 
 pub use audio::from_audio;
 pub use decode::from_encoded;
+pub use exe::from_exe;
 pub use images::{from_image, image_meta, is_image_preview_extension};
 pub use pdf::{from_pdf, from_pdf_page, pdf_page_count};
 pub use tools::SEVEN_ZIP_PROGRAMS;
