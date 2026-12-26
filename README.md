@@ -108,6 +108,8 @@ Images are decoded in pure Rust :
 `.jxl` (JPEG XL) too, through the decoder of the JPEG XL project itself, the
 one Chrome and Firefox use.
 
+`.heic`, `.heif` and `.avif` too.
+
 `.svg` is rendered by Slint's own vector engine.
 
 PSD files (`.psd`) display Photoshop's embedded JPEG thumbnail when one is
@@ -124,9 +126,6 @@ Videos (`.mp4`, `.mkv`, `.mov`, `.avi`, `.webm`, `.wmv`, `.flv`, `.m4v`, `.mpg`,
 
 - **Windows** -> the shell's thumbnail providers, so nothing extra to install.
 - **Linux** -> `ffmpeg` for video, Poppler (`pdftoppm` or `pdftocairo`) for PDF. Both optional; without them Favnyr simply shows the file-type icon.
-
-`.heic`, `.heif` and `.avif` take those same two routes: the shell providers on
-Windows, and `ffmpeg` on Linux, where it also serves these three formats.
 
 ## Pro tips
 
