@@ -31,8 +31,8 @@ notify             = "8"
 # crate answers `false` for that format whatever is asked, and its own test
 # says so. `avif` is the ENCODER; decoding would need `avif-native` and its C
 # library, and enabling it would make the crate claim AVIF is readable, so such
-# a file would be announced as previewable and then show nothing. Those go to a
-# local tool instead. `exr` fails the dependency policy, and `qoi` with `pnm`
+# a file would be announced as previewable and then show nothing. AVIF is read by
+# `heifer` below instead. `exr` fails the dependency policy, and `qoi` with `pnm`
 # were weighed and dropped twice.
 image              = { version = "0.25", default-features = false, features = [
     "jpeg", "png", "gif", "webp", "bmp", "tiff", "tga", "hdr", "ico",
@@ -45,6 +45,11 @@ image              = { version = "0.25", default-features = false, features = [
 # for compressed metadata boxes is an optional feature left off: previews need
 # pixels, not metadata.
 jxl-image-rs-integration = "0.8"
+# HEIC, HEIF and AVIF, registered into `image` the same way. Pure Rust as well,
+# with unsafe code forbidden; only its decoders are compiled.
+heifer             = { version = "1.11", default-features = false, features = [
+    "heic", "avif", "image",
+] }
 
 # --- Cross-platform dependencies — all offline, checked by cargo-deny ---
 # Known cross-OS folders (XDG on Linux / %APPDATA% on Windows).
