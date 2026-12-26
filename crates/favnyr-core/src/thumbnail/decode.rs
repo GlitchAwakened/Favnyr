@@ -29,7 +29,7 @@ const MAX_DECODE_ALLOC: u64 = 384 * 1024 * 1024;
 /// both its extension and its two signatures, bare codestream and container.
 /// Every decode then goes through the same funnel as any other format and
 /// inherits the ceilings below, which is why no format-specific branch exists
-/// for it.
+/// for it. HEIC, HEIF and AVIF arrive the same way.
 ///
 /// Called before any format detection, since that is what the signatures are
 /// for. Registration is idempotent and the call is nearly free once done.
@@ -37,6 +37,10 @@ pub(super) fn ensure_readers() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         jxl_image_rs_integration::register_image_decoding_hook();
+        // The thumbnail workers already run in parallel, so each decode keeps to one thread.
+        heifer::image_crate::register_image_decoder_hooks_with_options(
+            heifer::Options::new().with_max_threads(1),
+        );
     });
 }
 
