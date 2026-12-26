@@ -68,72 +68,8 @@ pub fn image_meta(path: &Path) -> Option<(u32, u32, u16, bool)> {
     Some((w, h, color_bits, has_alpha))
 }
 
-/// Image formats held in a container no in-process reader handles, and which
-/// an optional local tool can still open.
-///
-/// Deliberately a short list rather than "anything that failed": every entry
-/// costs a process when the tool is missing, and these three are the formats
-/// worth that cost. HEIC and HEIF carry HEVC, AVIF carries AV1, and all three
-/// sit in the same ISO base media container.
-#[cfg(not(windows))]
-fn is_external_reader_extension(extension: &str) -> bool {
-    extension.eq_ignore_ascii_case("heic")
-        || extension.eq_ignore_ascii_case("heif")
-        || extension.eq_ignore_ascii_case("avif")
-}
-
-/// Most bytes accepted back from the tool. It is asked for one frame bounded
-/// to `max_px`, so a few hundred kilobytes is already generous for the largest
-/// preview; well above that the file is not what was asked for and the read
-/// stops rather than growing.
-#[cfg(not(windows))]
-const MAX_TOOL_IMAGE_BYTES: usize = 4 * 1024 * 1024;
-
-/// Still image decoded by the local `ffmpeg`, used only for the containers
-/// above. One process, one frame, scaled inside the tool so no
-/// full-resolution image crosses back.
-///
-/// The tool is optional: a missing binary and a file it cannot read are the
-/// same answer here, and the entry keeps its type icon. Running out of process
-/// is what makes this the best contained of the readers, a crafted file costs
-/// a child process with a time budget and nothing else.
-#[cfg(not(windows))]
-fn from_external_reader(path: &Path, max_px: u32) -> Option<Thumbnail> {
-    use super::tools::{TOOL_TIMEOUT, no_console, run_bounded_output};
-    use std::process::Command;
-
-    // Bounds the large side without ever upscaling, as the video frames do.
-    let scale =
-        format!("scale='min({max_px},iw)':'min({max_px},ih)':force_original_aspect_ratio=decrease");
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-v", "error"]);
-    cmd.arg("-i").arg(path).args([
-        "-frames:v",
-        "1",
-        "-an",
-        "-vf",
-        &scale,
-        "-f",
-        "image2pipe",
-        "-vcodec",
-        "png",
-        "pipe:1",
-    ]);
-    no_console(&mut cmd);
-    let output = run_bounded_output(cmd, TOOL_TIMEOUT, MAX_TOOL_IMAGE_BYTES)?;
-    // A truncated prefix cannot be decoded, so a capped read is a failure here
-    // even though the bytes are returned.
-    if !output.complete || output.bytes.is_empty() {
-        return None;
-    }
-    // What the tool produced is derived from an untrusted file, so it goes
-    // through the same bounded decode as any other encoded bytes.
-    super::from_encoded(&output.bytes, max_px)
-}
-
-/// Thumbnail of an image file. Decoded in process when a reader exists for the
-/// format, and otherwise, for a few container formats, by an optional local
-/// tool. `None` when nothing can read it, which leaves the entry its icon.
+/// Thumbnail of an image file, decoded in process. `None` when no reader
+/// handles it, which leaves the entry its icon.
 pub fn from_image(path: &Path, max_px: u32) -> Option<Thumbnail> {
     let extension = path
         .extension()
@@ -147,17 +83,11 @@ pub fn from_image(path: &Path, max_px: u32) -> Option<Thumbnail> {
     }
 
     ensure_readers();
-    let decoded = image::ImageReader::open(path)
-        .ok()
-        .and_then(|reader| reader.with_guessed_format().ok())
-        .and_then(|reader| from_reader(reader, max_px));
-    // Windows asks its own shell providers for these formats, one step further
-    // out, so no tool is started here on that side.
-    #[cfg(not(windows))]
-    if decoded.is_none() && is_external_reader_extension(extension) {
-        return from_external_reader(path, max_px);
-    }
-    decoded
+    let reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    from_reader(reader, max_px)
 }
 
 #[cfg(test)]
@@ -169,22 +99,21 @@ mod tests {
     fn preview_extensions_follow_compiled_readers_and_embedded_previews() {
         for extension in [
             "png", "JPG", "jpeg", "gif", "webp", "bmp", "tiff", "tga", "hdr", "ico", "PSD", "af",
-            "afphoto", "afdesign", "afpub", "jxl",
+            "afphoto", "afdesign", "afpub", "jxl", "heic", "HEIF", "avif",
         ] {
             assert!(is_image_preview_extension(extension), "{extension}");
         }
         // Each of these is classified as an image elsewhere and still has no
-        // in-process reader, which is what this predicate reports. HEIC, HEIF
-        // and AVIF are served by an external tool that may be absent, so they
-        // belong here too. The rest are readers deliberately left out of the
-        // build, for reasons the manifest records next to the feature list.
+        // in-process reader, which is what this predicate reports. They are
+        // readers deliberately left out of the build, for reasons the manifest
+        // records next to the feature list.
         for extension in [
-            "xcf", "dds", "exr", "qoi", "pnm", "ppm", "pgm", "pbm", "pam", "heic", "heif", "avif",
-            "raw", "svg", "txt", "",
+            "xcf", "dds", "exr", "qoi", "pnm", "ppm", "pgm", "pbm", "pam", "raw", "svg", "txt", "",
         ] {
             assert!(!is_image_preview_extension(extension), "{extension}");
         }
-        for format in image::ImageFormat::all() {
+        // AVIF is the one format of the crate that a registered reader serves.
+        for format in image::ImageFormat::all().filter(|f| *f != image::ImageFormat::Avif) {
             for extension in format.extensions_str() {
                 assert_eq!(
                     is_image_preview_extension(extension),
@@ -287,24 +216,21 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// The files hold a 128x64 image, red on the left and blue on the right, to
+    /// be shown turned a quarter clockwise. Phones write that rotation in the
+    /// container and in the EXIF data: applying both would turn it twice.
     #[test]
-    #[cfg(not(windows))]
-    #[ignore = "requires a local sample of a container format and a local ffmpeg"]
-    fn a_container_sample_is_read_by_the_local_tool() {
-        let sample =
-            std::env::var_os("FAVNYR_TEST_CONTAINER_IMAGE").expect("container image sample path");
-        let path = Path::new(&sample);
-        let extension = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .unwrap_or_default();
-        assert!(is_external_reader_extension(extension), "{extension}");
-        // No in-process reader claims it, which is what sends it to the tool.
-        assert!(!is_image_preview_extension(extension));
-        let thumb = from_image(path, 128).expect("tool thumbnail");
-        assert!(thumb.width > 0 && thumb.height > 0);
-        assert!(thumb.width <= 128 && thumb.height <= 128);
-        assert_eq!(thumb.rgba.len() as u32, thumb.width * thumb.height * 4);
+    fn heic_and_avif_are_read_in_process_and_turned_once() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/thumbnail/testdata");
+        for name in ["rotated.heic", "rotated.avif"] {
+            let path = dir.join(name);
+            assert_eq!(image_meta(&path), Some((64, 128, 24, false)), "{name}");
+            let thumb = from_image(&path, 128).expect(name);
+            assert_eq!((thumb.width, thumb.height), (64, 128), "{name}");
+            let pixel = |y: usize| &thumb.rgba[(y * 64 + 32) * 4..][..3];
+            assert!(pixel(16)[0] > 200 && pixel(16)[2] < 50, "{name}");
+            assert!(pixel(112)[2] > 200 && pixel(112)[0] < 50, "{name}");
+        }
     }
 
     #[test]
